@@ -151,11 +151,14 @@ def render_lpds_filters(filters, scale_each=False, max_channels=4):
 # later integers (a V-cycle's inner stacks, a level index) stay part of the
 # bank's identity.
 #
-# WHICH ITERATION IS SHOWN.  In an LPDS stack the LAST layer's analysis and the
-# FIRST layer's synthesis never receive a gradient (the output never reads that
-# dual / the cold start makes no primal step), so showing either would make a
-# bank look frozen forever.  Images show the middle iteration, and the drift
-# numbers take the median over iterations.
+# WHICH ITERATIONS ARE SHOWN (2026-11-30: every one, was the middle one only).  Each bank's
+# iterations are logged as `<bank>/layer<k>` on ONE shared colour scale per bank, so a layer
+# whose filters grew or shrank shows it.  Expect two of them to stay at their init: in an LPDS
+# stack the LAST layer's analysis and the FIRST layer's synthesis never receive a gradient (the
+# output never reads that dual / the cold start makes no primal step).  Stacks longer than
+# `max_layers` (the multigrid V-cycles: up to ~200 copies) are subsampled evenly, first and last
+# kept; `layers="mid"` gives the old single middle-iteration image.  The drift numbers take the
+# median over iterations.
 
 def _gauss_convs(net):
     from models.components import _GaussConvNd
@@ -351,29 +354,52 @@ def _crop(a, width):
     return a[..., lo:lo + w, lo:lo + w]
 
 
+def _layer_picks(n, max_layers):
+    """Indices of the iterations to draw: all n, or `max_layers` evenly spaced (first and last
+    kept) when the stack is longer."""
+    if max_layers is None or n <= max_layers:
+        return list(range(n))
+    return sorted({int(round(i)) for i in np.linspace(0, n - 1, int(max_layers))})
+
+
 def collect_filter_images(net, scale_each=False, max_channels=4, max_filters=256,
-                          max_atoms=512):
+                          max_atoms=512, layers="all", max_layers=32):
     """{name: (3, H, W) grid in [0,1]} for any net -- no I/O, so it is testable.
 
-    * the old CDLNet-style A/B/D nets: exactly what `render_lpds_filters` always produced;
-    * everything else: the middle iteration's raw bank per `filters/<bank>` (the first
-      `max_filters` filters, up to `max_channels` input channels), plus the image-domain atoms
-      per level as `atoms/level<l>` where the net has them (`effective_atoms`).
+    * the old CDLNet-style A/B/D nets: exactly what `render_lpds_filters` always produced
+      (every stage's A and B, and D);
+    * everything else: each bank's raw filters (the first `max_filters`, up to `max_channels`
+      input channels) -- with `layers="all"` (default) EVERY iteration of a stack as
+      `<bank>/layer<k>` on one colour scale per bank (at most `max_layers` of them, evenly
+      spaced), a bank with a single copy (tied or not unrolled) as `<bank>`; with
+      `layers="mid"` the middle iteration only, as `<bank>` -- plus the image-domain atoms per
+      level as `atoms/level<l>` where the net has them (`effective_atoms`).
     """
+    if layers not in ("all", "mid"):
+        raise ValueError(f"layers must be 'all' or 'mid', got {layers!r}")
     if hasattr(net, "A") and hasattr(net, "B"):
         filters = extract_lpds_filters(net)
         return render_lpds_filters(filters, scale_each=scale_each, max_channels=max_channels)
 
     out = {}
-    # Group the MODULES, then move one bank per group to the cpu. `filter_banks`
-    # transfers every iteration's weight (216 host copies for the mglpds
-    # V-cycle) to draw only the middle one of each stack.
+    # Group the MODULES first and move only the drawn iterations' weights to the cpu (a V-cycle
+    # stack holds ~200 copies of a bank).
     stacks = {}
     for name, mod in _gauss_convs(net):
         stacks.setdefault(_template(name), []).append(mod)
     for tmpl, mods in stacks.items():
-        W = _weight(_mid(mods))[:max_filters]
-        out[_short(tmpl)] = filter_to_grid(W, scale_each=scale_each, max_channels=max_channels)
+        key = _short(tmpl)
+        if layers == "mid" or len(mods) == 1:
+            W = _weight(_mid(mods))[:max_filters]
+            out[key] = filter_to_grid(W, scale_each=scale_each, max_channels=max_channels)
+            continue
+        picks = _layer_picks(len(mods), max_layers)
+        Ws = {k: _weight(mods[k])[:max_filters] for k in picks}
+        gmax = max(float(W.abs().max()) for W in Ws.values())     # one scale for the bank
+        for k, W in Ws.items():
+            out[f"{key}/layer{k:02d}"] = filter_to_grid(W, scale_each=scale_each,
+                                                        global_max=gmax,
+                                                        max_channels=max_channels)
     for lvl, a in effective_atoms(net, max_atoms=max_atoms).items():
         out[f"atoms/level{lvl}"] = filter_to_grid(a, scale_each=scale_each, max_channels=1)
     return out
@@ -383,15 +409,18 @@ def collect_filter_images(net, scale_each=False, max_channels=4, max_filters=256
 # (3) IO / LOGGING LAYER — W&B OR DISK
 # ============================================================
 
-def get_filter_grids(net, scale_each=False, max_channels=4, init=None, stats=False):
+def get_filter_grids(net, scale_each=False, max_channels=4, init=None, stats=False,
+                     layers="all", max_layers=32):
     """W&B-compatible logging dict: filter IMAGES under `filters/...` for ANY net built from
     `components` convs (or the old A/B/D layout).  Returns {} (never raises) for a net with no
     such banks (e.g. E2E-VarNet), so unwrapped callers stay safe.
 
     Images only by default.  `stats=True` adds the `filter_stats` scalars (spread / drift),
     which walk EVERY iteration's weight; `init` is a `filter_snapshot` taken before training,
-    for the drift numbers, and is read only then."""
-    grids = collect_filter_images(net, scale_each=scale_each, max_channels=max_channels)
+    for the drift numbers, and is read only then. `layers` / `max_layers`: which iterations
+    of each bank (collect_filter_images) -- every one by default."""
+    grids = collect_filter_images(net, scale_each=scale_each, max_channels=max_channels,
+                                  layers=layers, max_layers=max_layers)
     out = {f"filters/{k}": wandb_image(img.permute(1, 2, 0).numpy())
            for k, img in grids.items()}
     if stats and not (hasattr(net, "A") and hasattr(net, "B")):
@@ -399,10 +428,12 @@ def get_filter_grids(net, scale_each=False, max_channels=4, init=None, stats=Fal
     return out
 
 
-def save_filters(net, save_dir, scale_each=False, max_channels=4):
+def save_filters(net, save_dir, scale_each=False, max_channels=4, layers="all",
+                 max_layers=32):
     """Save filter visualizations to disk as PNGs (any net; see `collect_filter_images`)."""
     os.makedirs(save_dir, exist_ok=True)
-    grids = collect_filter_images(net, scale_each=scale_each, max_channels=max_channels)
+    grids = collect_filter_images(net, scale_each=scale_each, max_channels=max_channels,
+                                  layers=layers, max_layers=max_layers)
     for name, img in grids.items():
         path = os.path.join(save_dir, f"{name.replace('/', '_')}.png")
         save_image(img, path)

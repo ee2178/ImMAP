@@ -443,7 +443,12 @@ SSDU_TRAINING = dict(kspace_loss="ssdu", ssdu_rho=0.2, ssdu_split_mode="points",
 # differ from the target's (PD vs PDFS) starts with ~no attention mass: this pair tests whether the
 # guide still turns on. Their own names, so they never resume the old-init runs' directories:
 #     MODELS="lggs_qkrandn lggs_guide_w_qkrandn" sbatch --array=0-1 --export=ALL torch/guided_recon_knee.sbatch
-for _base in ("lggs", "lggs_guide_w"):
+# lggs_guide_conv_qkrandn (2026-11-30): the guide's OWN analysis conv A_g in every layer (v = A_g w),
+# the similarity / energy W's SHARED with the target -- the hypothesis that PD and PDFS share a
+# latent space worth group-sparsifying once each contrast has its own dictionary into it: A_g maps
+# PD into codes the target's W_theta / W_phi / W_alpha compare directly. Sljiva's init, as the other
+# _qkrandn cells.
+for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
     MODELS[f"{_base}_qkrandn"] = dict(
         MODELS[_base], model=dict(MODELS[_base]["model"], params=dict(
             MODELS[_base]["model"]["params"], qk_init="randn")))

@@ -148,9 +148,50 @@ def test_render():
               num_cascades=1, sens_chans=2, sens_pools=1, chans=2, pools=1)}})) == {})
 
 
+def test_every_layer_is_logged():
+    """Every iteration's analysis and synthesis bank is drawn, as <bank>/layer<k>, on one colour
+    scale per bank (a layer scaled up shows brighter, not renormalised); long stacks are
+    subsampled with first and last kept; layers='mid' is the old single image."""
+    if not HAVE_TV:
+        print("[skip] test_every_layer_is_logged -- torchvision not installed")
+        return
+    vf = _vf()
+    K = 5
+    net = _net("lpds", K=K)
+    imgs = vf.collect_filter_images(net)
+    for bank in ("analysis", "synthesis"):
+        keys = sorted(k for k in imgs if k.startswith(f"{bank}/"))
+        check(f"lpds: {bank} logged for every layer",
+              keys == [f"{bank}/layer{k:02d}" for k in range(K)], str(keys))
+    mods = [m for n, m in vf._gauss_convs(net) if n.endswith("analysis")]
+    set_weight(mods[3], mods[3].weight * 3.0)
+    imgs = vf.collect_filter_images(net)
+    # complex filters render R = real, B = imag around 0.5 (G is a constant 0): measure R and B
+    dev = lambda t: float((t[[0, 2]] - 0.5).abs().mean())                # noqa: E731
+    check("one colour scale per bank: the 3x layer stands out, the others dim",
+          dev(imgs["analysis/layer03"]) > 2 * dev(imgs["analysis/layer01"]),
+          f"{dev(imgs['analysis/layer03']):.3f} vs {dev(imgs['analysis/layer01']):.3f}")
+    picks = vf._layer_picks(200, 32)
+    check("long stacks: <= max_layers picks, first and last kept",
+          len(picks) <= 32 and picks[0] == 0 and picks[-1] == 199, str(len(picks)))
+    mid = vf.collect_filter_images(net, layers="mid")
+    check("layers='mid': one image per bank, as before",
+          sorted(k for k in mid if "/" not in k) == sorted({"analysis", "synthesis"} & set(mid)))
+    from models.guided_lpds import LGGSNet
+    torch.manual_seed(0)
+    lg = LGGSNet(K=3, M=8, P=3, s=2, Mh=4, guide_window=3, attn_backend="gather",
+                 separate_guide_conv=True)
+    keys = set(vf.collect_filter_images(lg))
+    want = {f"{b}/layer{k:02d}" for b in ("analysis", "synthesis", "guide_analysis")
+            for k in range(3)}
+    check("LGGS (guide-conv): A, B and A_g for every layer", want <= keys,
+          str(sorted(keys))[:200])
+
+
 if __name__ == "__main__":
     test_banks_and_stats()
     test_atoms_match_adjoint()
     test_render()
+    test_every_layer_is_logged()
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     sys.exit(1 if FAIL else 0)
