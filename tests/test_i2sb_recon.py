@@ -1103,7 +1103,10 @@ def test_bridge_tgvn_trains_on_offline_pairs_with_its_own_data_consistency():
                 guide_maps="operator", train_pairs="offline", use_organ_mask=True,
                 val_mode="single_pass", val_step=None, val_seed=0, noise_std=(0.0, 0.001),
                 val_noise_std=0.0, dc_iters=0)
-    for x1s in ("guide", "adjoint"):
+    # offline pairs (the pair builds y, E, the side k-space) and measured ones (online ESPIRiT per
+    # step, phase-corrected: what the sbtgvn_c6_rt cells use since 2026-11-30)
+    for x1s, pairs in (("guide", "offline"), ("adjoint", "offline"),
+                       ("guide", "measured"), ("adjoint", "measured")):
         with tempfile.TemporaryDirectory() as d:
             torch.manual_seed(0)
             net = BridgeTGVN(guided=True, cond_sigma=True, **tiny)
@@ -1112,10 +1115,11 @@ def test_bridge_tgvn_trains_on_offline_pairs_with_its_own_data_consistency():
             train_i2sb_recon(net, torch.optim.Adam(net.parameters(), lr=1e-3), None, "cpu", dl,
                              DataLoader(TensorDataset(*paired_phantom(1, seed=1)[0]),
                                         batch_size=1), save_dir=d, wandb=w,
-                             **dict(base, x1_source=x1s))
-            assert any(not torch.equal(p, q) for p, q in zip(before, net.parameters())), x1s
+                             **dict(base, x1_source=x1s, train_pairs=pairs))
+            assert any(not torch.equal(p, q) for p, q in zip(before, net.parameters())), \
+                (x1s, pairs)
             psnr = [v["val/psnr"] for _, v in w.calls if "val/psnr" in v]
-            assert psnr and np.isfinite(psnr[-1]), x1s
+            assert psnr and np.isfinite(psnr[-1]), (x1s, pairs)
     with tempfile.TemporaryDirectory() as out:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts",
                                                      "make_guided_recon_configs.py"),
@@ -1130,9 +1134,81 @@ def test_bridge_tgvn_trains_on_offline_pairs_with_its_own_data_consistency():
             assert c["model"]["type"] == "BridgeTGVN" and p["num_cascades"] == 6
             assert p["tau"] == i2["tau"] == 0.19 and i2["x1_source"] == src
             assert i2["dc_iters"] == 0 and i2.get("train_dc_iters", 0) == 0
-            assert i2["train_pairs"] == "offline" and i2["support_thresh"] == 0.9
+            assert i2["train_pairs"] == "measured" and i2["support_thresh"] == 0.9
             assert c["training"]["crop"] is None and c["training"]["use_organ_mask"] is True
             assert c["data"]["train"]["pad_multiple"] == 1
+
+
+def test_offline_operator_maps_for_tgvn_have_unit_norm_everywhere():
+    """Offline maps are 0 outside the support (ESPIRiT eig 0.9). For a net that reads E, the pair's
+    E gets unit-norm maps everywhere (fill_maps) -- TGVN's trust projector is singular otherwise
+    and its output explodes (2026-11-30 crash). x0 is unchanged; with fill, BridgeTGVN stays
+    bounded on support-cut maps."""
+    from models.tgvn import BridgeTGVN
+    from sb.base import forward_sample, forward_std
+    from sb.i2sb_recon import predict_x0_recon
+    from training.i2sb_recon import _offline_pair
+    (b, _) = paired_phantom(1)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, H), indexing="ij")
+    b = list(b)
+    b[1] = b[1] * ((yy ** 2 + xx ** 2) < 0.8)                      # cut to a support
+    torch.manual_seed(0)
+    net = BridgeTGVN(guided=True, cond_sigma=True, num_cascades=2, sens_chans=4, sens_pools=2,
+                     chans=8, pools=2, kind="brownian", tau=0.19, n_points=N).eval()
+    sched = build_schedule(kind="brownian", tau=0.19, n_points=N)
+    kw = dict(OFF_KW, noise_std=0.0)
+    peak = {}
+    for fill in (False, True):
+        x0, x1, y, E, sn, *_, guide = _offline_pair(b, "cpu", x1_source="guide", net=net,
+                                                     fill_maps=fill, **kw)
+        S = next(o.smaps for o in E.ops if hasattr(o, "smaps"))
+        rss = S.abs().pow(2).sum(1).sqrt()
+        if fill:
+            assert torch.allclose(rss, torch.ones_like(rss), atol=1e-4)
+        else:
+            assert float(rss.min()) == 0.0
+        st = torch.tensor([999])
+        with torch.no_grad():
+            out = predict_x0_recon(net, forward_sample(sched, st, x0, x1),
+                                   forward_std(sched, st, xdim=x0.shape[1:]), x1=x1, y=y, E=E,
+                                   sigma_n=sn, guide=guide)
+        peak[fill] = float(out.abs().max())
+    x0_nofill = _offline_pair(b, "cpu", x1_source="guide", **kw)[0]
+    assert torch.allclose(x0, x0_nofill)                               # the target is the same
+    assert peak[True] < 10 * float(x0.abs().max()) < peak[False], peak
+
+
+def test_non_finite_steps_are_skipped_then_fatal():
+    """A step with a non-finite loss is NOT applied (the weights stay finite); more than
+    MAX_SKIPPED_FRACTION of an epoch stops the run."""
+    from training.recon import MAX_SKIPPED_FRACTION
+
+    class Flaky(torch.nn.Module):
+        def __init__(self, bad):
+            super().__init__()
+            self.inner, self.bad, self.calls = make_net(cond_x1=True), set(bad), 0
+            self.image_domain_only = True
+
+        def forward(self, *a, **k):
+            out, aux = self.inner(*a, **k)
+            self.calls += 1
+            return (out * float("nan") if self.calls in self.bad else out), aux
+    (b, _) = paired_phantom(4)
+    dl = DataLoader(TensorDataset(*b), batch_size=1, shuffle=False)
+    base = dict(num_epochs=1, steps_per_epoch=10, val_every_epochs=0, kind="brownian", tau=TAU,
+                n_points=N, R=4, acs_lines=8, kspace_type="measurement_awgn",
+                online_smaps="espirit", online_smaps_kws={"phase_correct": True},
+                x1_source="guide", guide_maps="operator", train_pairs="offline")
+    with tempfile.TemporaryDirectory() as d:
+        net = Flaky({3})
+        train_i2sb_recon(net, torch.optim.Adam(net.parameters(), lr=1e-3), None, "cpu", dl, None,
+                         save_dir=d, **base)
+        assert all(torch.isfinite(p).all() for p in net.parameters())
+        n_bad = int(MAX_SKIPPED_FRACTION * 10) + 1
+        net = Flaky(set(range(1, n_bad + 1)))
+        raises(RuntimeError, lambda: train_i2sb_recon(
+            net, torch.optim.Adam(net.parameters(), lr=1e-3), None, "cpu", dl, None,
+            save_dir=d, **base), "non-finite")
 
 
 def test_ascent_is_the_bridge_sampler_in_the_ve_coordinate():

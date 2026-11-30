@@ -597,17 +597,20 @@ MODELS["sbunet_small_x1_zf_cg"] = dict(MODELS["sbunet_small_x1_zf"],
 # consistency on y and trust guidance on the PD side scan, so the expectation E[x0 | x_t, y, guide]
 # is ONE network and the sampler needs NO CG step (dc_iters 0). x1 needs no extra channel: the
 # guide start's x1 is the guide (TGVN's trust term reads it), the zero-filled start's is E^H y (its
-# data consistency reads y). The sbunet_small_x1 recipe otherwise -- offline phase-corrected pairs,
-# which now carry y, E and the side k-space for a net that reads them (no ESPIRiT per step), Adam
-# 1e-4 + warmup/cosine, clip 1, the collapse alarm, random-step validation, support masking via
-# SUPPORT_MASK=1 -- except the crop: TGVN reads (y, E) on each slice's full grid, so one uncropped
-# slice per step.
+# data consistency reads y). The sbunet_small_x1 recipe otherwise -- Adam 1e-4 + warmup/cosine,
+# clip 1, the collapse alarm, random-step validation, support masking via SUPPORT_MASK=1 -- with two
+# differences: no crop (TGVN reads (y, E) on each slice's full grid: one uncropped slice per step),
+# and MEASURED training pairs (2026-11-30), not offline ones: every step measures as validation and
+# sampling do -- online ESPIRiT from the mask's ACS (thresh_eig 0: unit-norm maps everywhere, so
+# TGVN's trust projector is never singular), phase-corrected, x0 combined under those maps. ESPIRiT
+# costs ~27 ms per slice, small next to a 6-cascade TGVN step, and train / validation / test then
+# share one operator.
 for _src, _tag in (("guide", "guide"), ("adjoint", "zf")):
     MODELS[f"sbtgvn_c6_rt_{_tag}"] = dict(
         _RETRAIN, x1_source=_src,
         model=dict(type="BridgeTGVN", params=dict(guided=True, cond_sigma=True,
                                                   **dict(TGVN_SIZE, num_cascades=6), **SCHEDULE)),
-        i2sb=dict(RETRAIN_I2SB, dc_iters=0),
+        i2sb=dict(RETRAIN_I2SB, dc_iters=0, train_pairs="measured"),
         training=dict(RETRAIN_TRAINING, crop=None, crop_batch=1))
 # "sbunet_inv_stable": the BASELINE again -- I2SB-Inversion's 553M ADM, eps head, x_t only,
 # exactly sbunet_inv's network -- trained so that it cannot repeat the collapse. What blew up was

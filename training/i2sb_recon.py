@@ -133,7 +133,8 @@ from training.common import backtrack as do_backtrack, resync_schedule
 from training.i2sb import _bridge_loss
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
-from training.recon import (_check_paired, _ckpt_field, _guide, _unpack, _wants_guide,
+from training.recon import (MAX_SKIPPED_FRACTION, _check_paired, _ckpt_field, _guide, _unpack,
+                            _wants_guide,
                             guide_display,
                             operator_maps, undersample_guide)
 from visualization.image import recon_panel
@@ -246,7 +247,7 @@ def _phase_corrected_image(maps, k, *, acs_lines, center_frac):
 
 def _offline_pair(batch, device, *, acs_lines, center_frac, x1_source="guide", R=None,
                   mask_dist="uniform", mask_offset=0, adjust_accel=False, noise_std=0.0,
-                  noise_dist="uniform", generator=None, net=None, **_):
+                  noise_dist="uniform", generator=None, net=None, fill_maps=False, **_):
     """One paired batch -> the "OFFLINE PAIRS" training pair, no ESPIRiT:
     (x0, x1, y, E, sigma_n, organ_mask, gt, None), shaped like `_measure`'s output.
 
@@ -259,6 +260,16 @@ def _offline_pair(batch, device, *, acs_lines, center_frac, x1_source="guide", R
     measurement_awgn) and E = M F S_pc -- for x1_source "adjoint" (x1 = E^H y), for the
     training-time CG step, and for a regressor that reads (y, E) itself (BridgeTGVN). Without it:
     y = E = None and sigma_n = 0 (x1_source "guide" only).
+
+    `fill_maps`: E's maps get UNIT NORM at every pixel -- the offline maps (normalized) on their
+    support, the measured coil images' own direction (c / ||c||) outside it. The offline maps are
+    exactly 0 outside the support (ESPIRiT eig 0.9), which a net that reads E can choke on:
+    TGVN's trust projector solves S^H (I + M / delta^2) S x = b, singular where S = 0 while b
+    (x_t - H(w): bridge noise everywhere) is not, so its CG divides by ~0 and the iterate explodes
+    (2026-11-30: x0_hat ~1e3 after two untrained cascades, NaN -> the NormUnet Cholesky in
+    training). Unit-norm maps everywhere are what TGVN assumes and what the online maps
+    (thresh_eig 0) give at validation. x0 stays the offline SENSE image (0 outside the support);
+    the support-masked loss never looks there.
 
     `net`, a regressor that takes a guide (training/recon.py::_wants_guide): its guide is built
     from the fully-sampled side scan as at validation (training/recon.py::_guide, guide_R 1, under
@@ -283,10 +294,18 @@ def _offline_pair(batch, device, *, acs_lines, center_frac, x1_source="guide", R
         mask = get_mask(x0, R=R, acs_lines=acs_lines, mode=mask_dist, offset=mask_offset,
                         center_frac=center_frac, adjust_accel=adjust_accel)
         y, sigma_n = kspace_awgn(k, mask, noise_std, noise_dist, generator=generator)
+        S_op = S_pc
+        if fill_maps:
+            c = ifftc(k)
+            nrm = S_pc.abs().pow(2).sum(dim=1, keepdim=True).sqrt()
+            cn = c.abs().pow(2).sum(dim=1, keepdim=True).sqrt()
+            fill = torch.where(cn > 0, c / cn.clamp_min(1e-30),
+                               torch.full_like(c, c.shape[1] ** -0.5))
+            S_op = torch.where(nrm > 0, S_pc / nrm.clamp_min(1e-30), fill)
         # a fixed std comes back as a plain number: one per sample either way
         sigma_n = torch.as_tensor(sigma_n, dtype=x0.real.dtype, device=x0.device).reshape(-1)
         sigma_n = sigma_n.expand(x0.shape[0]) if sigma_n.numel() == 1 else sigma_n
-        E = Mask(mask) @ FFT2D() @ Sense(S_pc)
+        E = Mask(mask) @ FFT2D() @ Sense(S_op)
     if x1_source == "guide":
         x1 = _phase_corrected_image(S, g, **kw)
     elif x1_source == "adjoint":
@@ -573,7 +592,7 @@ def train_i2sb_recon(
     trainable = [p for p in net.parameters() if p.requires_grad]
     for epoch in range(start_epoch, num_epochs):
         net.train()
-        running_loss, n_batches = 0.0, 0
+        running_loss, n_batches, n_skipped = 0.0, 0, 0
         gnorm_sum = torch.zeros((), device=device)
         gnorm_max = torch.zeros((), device=device)
         zero_frac = torch.zeros((), device=device)
@@ -598,7 +617,8 @@ def train_i2sb_recon(
                                       x1_source=x1_source, noise_std=noise_std,
                                       noise_dist=noise_dist, mask_dist=mask_dist,
                                       mask_offset=mask_offset, adjust_accel=adjust_accel,
-                                      R=R if offline_meas else None, net=net)
+                                      R=R if offline_meas else None, net=net,
+                                      fill_maps=not getattr(net, "image_domain_only", False))
                         if train_pairs == "offline" else _measure(
                             batch, net, device, kspace_type=kspace_type, noise_std=noise_std,
                             guide_offset="random", **meas))
@@ -641,6 +661,23 @@ def train_i2sb_recon(
                      if p.grad is not None] or [torch.zeros((), device=device)]))
             gnorm_sum = gnorm_sum + gnorm.detach()
             gnorm_max = torch.maximum(gnorm_max, gnorm.detach())
+            # A NON-FINITE step is not applied: one NaN gradient taken by Adam poisons every weight
+            # and the next forward fails somewhere far from the cause (2026-11-30: BridgeTGVN's
+            # NormUnet Cholesky). Dropped, counted, and fatal past MAX_SKIPPED_FRACTION of an
+            # epoch, as training/recon.py. The step's single device sync.
+            step_ok = bool(torch.isfinite(torch.as_tensor(step_loss)) & torch.isfinite(gnorm))
+            if not step_ok:
+                opt.zero_grad(set_to_none=True)
+                n_skipped += 1
+                if n_skipped > MAX_SKIPPED_FRACTION * steps_per_epoch:
+                    raise RuntimeError(
+                        f"[epoch {epoch}] {n_skipped} of {steps_per_epoch} steps had a non-finite "
+                        f"loss or gradient (last: loss {float(step_loss):.3e}, grad norm "
+                        f"{float(gnorm):.3e}); not applied -- stopping rather than training on.")
+                if sched is not None and not isinstance(sched, ReduceLROnPlateau):
+                    sched.step()
+                pbar.update(1)
+                continue
             if n_batches == steps_per_epoch - 1:
                 # the epoch's last step: the share of tensors whose gradient is EXACTLY zero (or
                 # absent). A healthy net has ~none; a trunk cut off from the loss has nearly all
