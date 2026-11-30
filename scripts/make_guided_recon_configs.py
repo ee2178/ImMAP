@@ -333,6 +333,14 @@ MODELS = {
                            model_comment="fastMRI E2E-VarNet on the operator's coil maps "
                                          "(online ESPIRiT; no sensitivity network), SENSE-"
                                          "combined complex output."),
+    # ... and the same supplied maps with the RSS output (2026-11-30): e2evarnet differs from
+    # this ONLY in where the maps come from, e2evarnet_maps only in the output -- so the pair
+    # separates "own vs supplied maps" from "RSS vs SENSE output" (RSS keeps the coil-noise bias).
+    "e2evarnet_maps_rss": dict(task="recon", guided=False, grid_base="varnet", pad_multiple=1,
+                               model=None, model_params=dict(use_smaps=True, output="rss"),
+                               model_comment="fastMRI E2E-VarNet on the operator's coil maps "
+                                             "(online ESPIRiT; no sensitivity network), RSS "
+                                             "magnitude output."),
     "varnet_img": dict(task="recon", guided=False, grid_base="varnet", pad_multiple=1,
                        model=dict(type="TGVN", params=dict(guided=False, cond_sigma=True,
                                                            use_smaps=True, **TGVN_SIZE))),
