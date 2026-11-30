@@ -35,6 +35,13 @@
 # sampler's hard support at inference; runs in s4_noise-vlow_supp/):
 #                SUPPORT_MASK=1 MODELS="sbunet_small_x1 sbunet_small_x1_zf sbunet_small_x1_cg sbunet_small_x1_zf_cg" \
 #                    sbatch --array=0-3 --export=ALL bigpurple/i2sb_retrain_knee.sbatch
+# The CG-trained pair at a LOWER CG weight (2026-11-30): trained and sampled at lam 0.1 / 0.5
+#                SUPPORT_MASK=1 MODELS="sbunet_small_x1_cg_lam0.1 sbunet_small_x1_cg_lam0.5 sbunet_small_x1_zf_cg_lam0.1 sbunet_small_x1_zf_cg_lam0.5" \
+#                    sbatch --array=0-3 --export=ALL bigpurple/i2sb_retrain_knee.sbatch
+# Hybrid-start bridges (2026-11-30): x1 = measured lines + the guide's elsewhere (a shorter bridge:
+# try a smaller TAU too, e.g. TAU=0.1 -- the cell names carry it):
+#                SUPPORT_MASK=1 MODELS="sbunet_small_x1_hyb sbunet_small_x1_hyb_ratio sbunet_small_x1_hyb_cg_lam0.5" \
+#                    sbatch --array=0-2 --export=ALL bigpurple/i2sb_retrain_knee.sbatch
 # I2SB-TGVN on the same recipe (BridgeTGVN, 6 cascades, its own DC, no CG; measured pairs, one full slice / step):
 #                SUPPORT_MASK=1 MODELS="sbtgvn_c6_rt_guide sbtgvn_c6_rt_zf" \
 #                    sbatch --array=0-1 --export=ALL bigpurple/i2sb_retrain_knee.sbatch

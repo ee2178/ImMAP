@@ -125,6 +125,7 @@ from operators.fourier import ifftc
 from physics.mask import get_mask_cached as get_mask, resolve_acs_lines
 from sb.base import build_schedule, n_steps, forward_sample, forward_std
 from sb.i2sb_recon import (DC_LAM, TAU_SCALES, X1_SOURCES, bridge_noise_scale, bridge_start,
+                           needs_guide_image,
                            cg_data_consistency, online_support,
                            predict_x0_recon, i2sb_recon_sample)
 from training.common import (EMA, POSTFIX_EVERY, apply_loss_mask, embed_for_net, get_lr,
@@ -194,13 +195,14 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
         # ONE line phase for this batch, shared by the bridge start and the net's guide below
         guide_offset = int(torch.randint(int(round(float(guide_R))), (1,), generator=generator,
                                          device=generator.device if generator else "cpu"))
-    if x1_source == "guide":
-        # the side scan as an IMAGE on the measured grid, whatever domain the net takes its
+    if needs_guide_image(x1_source):
+        # the side scan as an IMAGE on the measured grid (the "guide" start, and the image the
+        # "hybrid" starts fill E's null space from), whatever domain the net takes its
         # guide in: same undersampling (and offset) as the net's guide, the operator's maps
         if side is None:
-            raise ValueError("x1_source='guide' needs a paired loader (side k-space)")
+            raise ValueError(f"x1_source={x1_source!r} needs a paired loader (side k-space)")
         if isinstance(side, dict):
-            raise ValueError("x1_source='guide' starts the bridge from ONE side slice; set "
+            raise ValueError(f"x1_source={x1_source!r} starts the bridge from ONE side slice; set "
                              "data.*.guide_slices to 1")
         g = undersample_guide(side.to(device, non_blocking=True), guide_R, guide_acs_lines,
                               guide_mask_dist, guide_offset)
@@ -308,12 +310,17 @@ def _offline_pair(batch, device, *, acs_lines, center_frac, x1_source="guide", R
         E = Mask(mask) @ FFT2D() @ Sense(S_op)
     if x1_source == "guide":
         x1 = _phase_corrected_image(S, g, **kw)
-    elif x1_source == "adjoint":
+    elif x1_source == "adjoint" or x1_source.startswith("hybrid"):
         if E is None:
-            raise ValueError("offline pairs with x1_source 'adjoint' need a measurement (R)")
-        x1 = E.adjoint(y)
+            raise ValueError(f"offline pairs with x1_source {x1_source!r} need a measurement (R)")
+        # the hybrid fills E's null space from the guide image in the pair's own convention
+        # (phase-corrected by its own centre block, as the "guide" start)
+        x1 = bridge_start(y, E, x1_source,
+                          guide_image=(_phase_corrected_image(S, g, **kw)
+                                       if needs_guide_image(x1_source) else None))
     else:
-        raise ValueError(f"offline pairs start from 'guide' or 'adjoint', not {x1_source!r}")
+        raise ValueError(f"offline pairs start from 'guide', 'adjoint' or a hybrid, not "
+                         f"{x1_source!r}")
     guide = None
     if net is not None and _wants_guide(net):
         if E is None:
@@ -519,10 +526,11 @@ def train_i2sb_recon(
         if getattr(net, "image_domain_only", False) and getattr(net, "guided", False):
             raise ValueError(f"train_pairs='offline': {type(net).__name__} is image-domain but "
                              f"takes a guide image -- not built on offline pairs")
-        if x1_source not in ("guide", "adjoint") or int(guide_R) != 1:
-            raise ValueError("train_pairs='offline' builds x1 from the fully sampled guide or the "
-                             "zero-filled measurement: needs x1_source 'guide' or 'adjoint' and "
-                             f"guide_R 1 (got {x1_source!r}, {guide_R})")
+        if x1_source not in ("guide", "adjoint", "hybrid", "hybrid_phase", "hybrid_ratio")                 or int(guide_R) != 1:
+            raise ValueError("train_pairs='offline' builds x1 from the fully sampled guide, the "
+                             "zero-filled measurement or their k-space hybrid: needs x1_source "
+                             "'guide', 'adjoint' or 'hybrid*' and guide_R 1 (got "
+                             f"{x1_source!r}, {guide_R})")
         if not (online_smaps and (online_smaps_kws or {}).get("phase_correct")):
             raise ValueError("train_pairs='offline' trains on phase-corrected pairs, so the "
                              "operator's online maps must be phase-corrected too "
@@ -610,7 +618,8 @@ def train_i2sb_recon(
                         batch = next(train_iter)
                     # a measurement on the offline pair when anything reads it: the zero-filled
                     # start, the training-time CG step, or a net that takes y / E itself
-                    offline_meas = (x1_source == "adjoint" or int(train_dc_iters) > 0
+                    offline_meas = (x1_source == "adjoint" or x1_source.startswith("hybrid")
+                                    or int(train_dc_iters) > 0
                                     or not getattr(net, "image_domain_only", False))
                     parts.append(
                         _offline_pair(batch, device, acs_lines=acs_lines, center_frac=center_frac,

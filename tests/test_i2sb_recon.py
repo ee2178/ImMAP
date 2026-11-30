@@ -1057,7 +1057,8 @@ def test_sbunet_small_x1_family_configs():
     sys.path.insert(0, os.path.join(REPO, "scripts"))
     import make_guided_recon_configs as gen
     names = ("sbunet_small_x1", "sbunet_small_x1_zf", "sbunet_small_x1_cg",
-             "sbunet_small_x1_zf_cg")
+             "sbunet_small_x1_zf_cg", "sbunet_small_x1_cg_lam0.1", "sbunet_small_x1_zf_cg_lam0.5",
+             "sbunet_small_x1_hyb", "sbunet_small_x1_hyb_ratio", "sbunet_small_x1_hyb_cg_lam0.5")
     with tempfile.TemporaryDirectory() as out:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts",
                                                      "make_guided_recon_configs.py"),
@@ -1075,11 +1076,14 @@ def test_sbunet_small_x1_family_configs():
         assert c["data"]["train"]["organ_mask_source"] == "smaps", n
         assert i2["support_thresh"] == gen.I2SB_SUPPORT["support_thresh"], n
         assert i2["train_pairs"] == "offline", n
-        assert i2["x1_source"] == ("adjoint" if "_zf" in n else "guide"), n
-        cg = n.endswith("_cg")
+        assert i2["x1_source"] == ("adjoint" if "_zf" in n else "hybrid_ratio" if "_ratio" in n
+                                   else "hybrid_phase" if "_hyb" in n else "guide"), n
+        cg = "_cg" in n
         assert i2.get("train_dc_iters", 0) == (gen.I2SB_DC["dc_iters"] if cg else 0), n
         if cg:
             assert i2["dc_iters"] == i2["train_dc_iters"] and i2["dc_lam"] == i2["train_dc_lam"]
+            lam = float(n.split("_lam")[1]) if "_lam" in n else gen.I2SB_DC["dc_lam"]
+            assert i2["dc_lam"] == lam, n
         assert c["paths"]["save_dir"].split("/")[-2].endswith("_supp"), n
 
 
@@ -1238,6 +1242,61 @@ def test_kspace_hybrid_fills_the_unmeasured_lines_from_the_guide():
     assert err["none"] > 0.1 and err["phase"] < 1e-3 and err["ratio"] < 0.05, err
     zf = E.adjoint(y)
     assert float((zf - full).norm() / full.norm()) > err["ratio"]
+
+
+def test_hybrid_bridge_start_is_data_plus_guide_null_space():
+    """x1_source "hybrid*": with unit-norm maps x1 = E^H y + (I - E^H E) x_g exactly; a guide
+    equal to the target gives the target; 'phase' undoes a constant complex factor on the guide;
+    the starts need the guide image."""
+    from sb.i2sb_recon import X1_SOURCES, guide_hybrid, needs_guide_image
+    (b, S) = paired_phantom(2)
+    k, image = b[0], b[2]
+    maps = S.unsqueeze(0).expand(2, -1, -1, -1)                         # unit norm everywhere
+    mask = get_mask_cached(image, R=4, acs_lines=8, mode="uniform")
+    E = Mask(mask) @ FFT2D() @ Sense(maps)
+    x0 = Sense(maps).adjoint(__import__("operators.fourier", fromlist=["ifftc"]).ifftc(k))
+    y = E.forward(x0)
+    xg = Sense(maps).adjoint(__import__("operators.fourier", fromlist=["ifftc"]).ifftc(b[5]))
+    want = E.adjoint(y) + xg - E.adjoint(E.forward(xg))
+    assert torch.allclose(bridge_start(y, E, "hybrid", guide_image=xg), want, atol=1e-5)
+    assert torch.allclose(guide_hybrid(y, E, x0), x0, atol=1e-5)
+    off = x0 * torch.tensor(2.0 * np.exp(1j * 0.9), dtype=x0.dtype)
+    rel = lambda a: float((a - x0).norm() / x0.norm())                   # noqa: E731
+    assert rel(bridge_start(y, E, "hybrid_phase", guide_image=off)) < 1e-3
+    assert rel(bridge_start(y, E, "hybrid", guide_image=off)) > 0.1
+    assert rel(bridge_start(y, E, "hybrid_ratio", guide_image=off)) < 0.05
+    # the measured lines dominate: closer to x0 than the guide itself or the zero-filled image
+    h = bridge_start(y, E, "hybrid_phase", guide_image=xg)
+    assert rel(h) < min(rel(xg), rel(E.adjoint(y)))
+    assert all(needs_guide_image(s) for s in X1_SOURCES if s.startswith("hybrid"))
+    assert not needs_guide_image("adjoint")
+    raises(ValueError, lambda: bridge_start(y, E, "hybrid_phase"), "needs the guide image")
+    raises(ValueError, lambda: bridge_start(y, E, "hybrid_x"), "not supported")
+
+
+def test_hybrid_start_on_offline_and_measured_pairs():
+    """The offline pair's hybrid start is the guide start's image spliced into ITS measurement;
+    it needs the measurement; the loop trains with it on offline pairs and on measured ones."""
+    from training.i2sb_recon import _offline_pair
+    (b, _) = paired_phantom(2)
+    _, xg, *_ = _offline_pair(b, "cpu", x1_source="guide", **OFF_KW)
+    _, x1, y, E, *_ = _offline_pair(b, "cpu", x1_source="hybrid_phase", **OFF_KW)
+    assert torch.allclose(x1, bridge_start(y, E, "hybrid_phase", guide_image=xg), atol=1e-6)
+    raises(ValueError, lambda: _offline_pair(b, "cpu", x1_source="hybrid", acs_lines=8,
+                                             center_frac=None), "need a measurement")
+    dl = DataLoader(TensorDataset(*paired_phantom(4)[0]), batch_size=2, shuffle=False)
+    base = dict(num_epochs=1, steps_per_epoch=2, val_every_epochs=1, kind="brownian", tau=TAU,
+                n_points=N, R=4, acs_lines=8, kspace_type="measurement_awgn",
+                online_smaps="espirit", online_smaps_kws={"phase_correct": True},
+                guide_maps="operator")
+    for pairs, src in (("offline", "hybrid_phase"), ("measured", "hybrid_ratio"),
+                       ("offline", "hybrid")):
+        with tempfile.TemporaryDirectory() as d:
+            net = make_net(cond_x1=True)
+            before = [p.detach().clone() for p in net.parameters()]
+            train_i2sb_recon(net, torch.optim.Adam(net.parameters(), lr=1e-3), None, "cpu", dl,
+                             dl, save_dir=d, **dict(base, train_pairs=pairs, x1_source=src))
+            assert any(not torch.equal(a, c) for a, c in zip(before, net.parameters())), src
 
 
 def test_ascent_is_the_bridge_sampler_in_the_ve_coordinate():

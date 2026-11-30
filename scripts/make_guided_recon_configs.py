@@ -613,6 +613,25 @@ for _base in ("sbunet_small_x1_cg", "sbunet_small_x1_zf_cg"):
     for _lam in (0.1, 0.5):
         MODELS[f"{_base}_lam{_lam:g}"] = dict(
             MODELS[_base], i2sb=dict(MODELS[_base]["i2sb"], train_dc_lam=_lam, dc_lam=_lam))
+# HYBRID-START BRIDGES (2026-11-30): x1 = the k-space hybrid, the measured PDFS lines kept and the
+# guide's everywhere else, x1 = S^H F^-1 (y + (1 - M) F S x_g) = E^H y + (I - E^H E) x_g
+# (sb/i2sb_recon.py::guide_hybrid; scripts/hybrid_start_preview.py shows it). Already consistent
+# with y on the measured lines, alias-free, the guide supplying the null space: a SHORTER bridge
+# than guide -> target (only the unmeasured contrast is left to fix), so it may want a smaller tau
+# than the guide start's (--tau / the launcher's TAU). The sbunet_small_x1 recipe otherwise (offline
+# pairs: the guide image phase-corrected by its own centre block, as the guide start's):
+#   sbunet_small_x1_hyb              x1_source "hybrid_phase": the guide rotated into the
+#                                    target's low-res phase, one LS scale (from the ACS block)
+#   sbunet_small_x1_hyb_ratio        "hybrid_ratio": the guide times the low-res complex ratio
+#                                    target / guide (its low-frequency contrast made the target's)
+#   sbunet_small_x1_hyb_cg_lam0.5    hyb, trained and sampled through the CG step at lam 0.5
+# ("hybrid", the raw splice, is available as an x1_source too.)
+MODELS["sbunet_small_x1_hyb"] = dict(MODELS["sbunet_small_x1"], x1_source="hybrid_phase")
+MODELS["sbunet_small_x1_hyb_ratio"] = dict(MODELS["sbunet_small_x1"], x1_source="hybrid_ratio")
+MODELS["sbunet_small_x1_hyb_cg_lam0.5"] = dict(
+    MODELS["sbunet_small_x1_hyb"],
+    i2sb=dict(MODELS["sbunet_small_x1_hyb"]["i2sb"], **dict(TRAIN_DC, train_dc_lam=0.5,
+                                                            dc_lam=0.5)))
 # I2SB-TGVN ON THE SAME RECIPE (2026-11-25): BridgeTGVN (models/tgvn/adapter.py; 6 cascades, the
 # tgvn_c6 size) as the whole regressor -- its cascades start at x_t and carry TGVN's own data
 # consistency on y and trust guidance on the PD side scan, so the expectation E[x0 | x_t, y, guide]

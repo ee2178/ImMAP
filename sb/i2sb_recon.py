@@ -19,6 +19,11 @@ sb/i2sb_recon.py -- I2SB for accelerated MRI RECONSTRUCTION.
                          and the sampler's data consistency. Its width is the MASK's centre block
                          (center_frac / acs_lines): ~15 lines at knee R8 center_frac 0.04, so a
                          sharper start needs a wider centre in the mask, not a change here.
+             "hybrid"    the K-SPACE HYBRID (2026-11-30): the measured lines kept, the guide's
+                         everywhere else, x1 = S^H F^-1 (y + (1 - M) F S x_g) with x_g the
+                         "guide" image -- the range of E^H from the data, its null space from
+                         the guide. "hybrid_phase" / "hybrid_ratio" first align the guide to the
+                         target's ACS block (kspace_hybrid's align). Needs a paired loader.
 
 The bridge is the ordinary sb/base.py one, run on COMPLEX tensors. Nothing in forward_sample or
 reverse_sample is real-specific except the noise: `torch.randn_like` on a complex tensor draws
@@ -56,7 +61,17 @@ from sb.base import _per_sample, forward_std, n_steps, reverse_sample, space_ind
 from solvers.cg import batched_cg
 
 
-X1_SOURCES = ("adjoint", "acs", "guide")
+X1_SOURCES = ("adjoint", "acs", "guide", "hybrid", "hybrid_phase", "hybrid_ratio")
+
+
+def needs_guide_image(source):
+    """Does bridge start `source` need the guide image (a paired loader's side scan)?"""
+    return source == "guide" or source.startswith("hybrid")
+
+
+def hybrid_align(source):
+    """"hybrid" -> "none", "hybrid_phase" -> "phase", "hybrid_ratio" -> "ratio"."""
+    return "none" if source == "hybrid" else source[len("hybrid_"):]
 TAU_SCALES = ("none", "x1_rms")
 
 
@@ -182,6 +197,22 @@ def kspace_hybrid(y, E, side_k, align="none", eps=1e-3):
     return (S.conj() * ifftc(k)).sum(1, keepdim=True)
 
 
+def guide_hybrid(y, E, guide_image, align="none"):
+    """kspace_hybrid from the guide's coil-COMBINED image x_g (B, 1, H, W): its coil k-space is
+    re-synthesized through E's maps, F S x_g. With unit-norm maps that is exactly
+
+        x1 = E^H y + (I - E^H E) x_g
+
+    the measured part from the data, the null space of E from the guide. What the bridge start
+    uses: the training pairs and the sampler both have x_g (the "guide" start's image), in the
+    pair's own phase convention."""
+    from training.recon import operator_maps
+    if guide_image.shape != (y.shape[0], 1, *y.shape[-2:]):
+        raise ValueError(f"guide image {tuple(guide_image.shape)} is not (B, 1, H, W) on the "
+                         f"measured grid {tuple(y.shape[-2:])}")
+    return kspace_hybrid(y, E, fftc(operator_maps(E) * guide_image.to(y)), align=align)
+
+
 def bridge_start(y, E, source="adjoint", guide_image=None):
     """The prior endpoint x1. Deterministic in (y, guide), so it is the same at train and test
     time. "guide" needs `guide_image`: the side (other-contrast) scan's coil combination under
@@ -194,6 +225,11 @@ def bridge_start(y, E, source="adjoint", guide_image=None):
             raise ValueError(f"guide image {tuple(guide_image.shape)} is not (B, 1, H, W) on "
                              f"the measured grid {tuple(y.shape[-2:])}")
         return guide_image
+    if source in X1_SOURCES and source.startswith("hybrid"):
+        if guide_image is None:
+            raise ValueError(f"x1_source={source!r} needs the guide image (a paired loader's "
+                             "side scan, combined under the operator's maps)")
+        return guide_hybrid(y, E, guide_image, align=hybrid_align(source))
     if source == "adjoint":
         return E.adjoint(y)
     if source == "acs":
