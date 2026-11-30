@@ -1211,6 +1211,35 @@ def test_non_finite_steps_are_skipped_then_fatal():
             save_dir=d, **base), "non-finite")
 
 
+def test_kspace_hybrid_fills_the_unmeasured_lines_from_the_guide():
+    """kspace_hybrid: the target's measured lines + the guide's elsewhere. A guide equal to the
+    target gives the fully-sampled image exactly; a guide that is the target times a constant
+    complex factor is undone by 'phase' and 'ratio' (not by the raw splice); the measured lines
+    of the hybrid's coil k-space are the measurement's."""
+    from operators.fourier import fftc, ifftc
+    from physics.mask import get_mask_cached
+    from sb.i2sb_recon import kspace_hybrid
+    (b, S) = paired_phantom(1)
+    k, maps = b[0], b[1]
+    mask = get_mask_cached(b[2], R=4, acs_lines=8, mode="uniform")
+    E = Mask(mask) @ FFT2D() @ Sense(maps)
+    y = mask * k
+    full = (maps.conj() * ifftc(k)).sum(1, keepdim=True)
+    for a in ("none", "phase"):
+        assert torch.allclose(kspace_hybrid(y, E, k, align=a), full, atol=1e-4), a
+    # the ratio is regularized (shrinks where the low-res guide is dark): close, not exact
+    r = kspace_hybrid(y, E, k, align="ratio")
+    assert float((r - full).norm() / full.norm()) < 0.05
+    g = k * (2.0 * np.exp(1j * 0.9))
+    err = {a: float((kspace_hybrid(y, E, g, align=a) - full).norm() / full.norm())
+           for a in ("none", "phase", "ratio")}
+    # the raw splice is wrong only on the unmeasured lines (the measured ones, ACS included, are
+    # exact): ~25% here; both alignments undo the factor
+    assert err["none"] > 0.1 and err["phase"] < 1e-3 and err["ratio"] < 0.05, err
+    zf = E.adjoint(y)
+    assert float((zf - full).norm() / full.norm()) > err["ratio"]
+
+
 def test_ascent_is_the_bridge_sampler_in_the_ve_coordinate():
     """sb/ascent.py: on the bridge's own schedule with zeta 'ddpm' the ascent IS i2sb_recon_sample
     (same noise draws); the swapped schedules share its endpoints and NFE; zeta 0 is

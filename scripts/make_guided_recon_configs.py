@@ -605,6 +605,14 @@ MODELS["sbunet_small_x1_cg"] = dict(MODELS["sbunet_small_x1"],
                                     i2sb=dict(MODELS["sbunet_small_x1"]["i2sb"], **TRAIN_DC))
 MODELS["sbunet_small_x1_zf_cg"] = dict(MODELS["sbunet_small_x1_zf"],
                                        i2sb=dict(MODELS["sbunet_small_x1_zf"]["i2sb"], **TRAIN_DC))
+# LOWER CG WEIGHT (2026-11-30): the lam sweep on the CG-trained pair favours lam 0.1 - 0.5 at
+# inference. A net trained on the CG OUTPUT sees what the CG leaves (the aliasing a light prior
+# lets through) and learns to undo it, so it needs no heavy pull towards its own guess. These train
+# AND sample at the lower lam (train_dc_lam = dc_lam); everything else is the _cg cell's.
+for _base in ("sbunet_small_x1_cg", "sbunet_small_x1_zf_cg"):
+    for _lam in (0.1, 0.5):
+        MODELS[f"{_base}_lam{_lam:g}"] = dict(
+            MODELS[_base], i2sb=dict(MODELS[_base]["i2sb"], train_dc_lam=_lam, dc_lam=_lam))
 # I2SB-TGVN ON THE SAME RECIPE (2026-11-25): BridgeTGVN (models/tgvn/adapter.py; 6 cascades, the
 # tgvn_c6 size) as the whole regressor -- its cascades start at x_t and carry TGVN's own data
 # consistency on y and trust guidance on the PD side scan, so the expectation E[x0 | x_t, y, guide]

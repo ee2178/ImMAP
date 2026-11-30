@@ -50,6 +50,7 @@ to convergence with lam -> 0, so `dc_iters` is the effective regularizer as much
 
 import torch
 
+from operators.fourier import fftc, ifftc
 from physics.object_mask import otsu_threshold
 from sb.base import _per_sample, forward_std, n_steps, reverse_sample, space_indices
 from solvers.cg import batched_cg
@@ -126,6 +127,59 @@ def acs_lines_mask(y, E):
             hi += 1
         out[i, lo:hi + 1] = True
     return out[:, None, None, :].to(y.device)
+
+
+HYBRID_ALIGN = ("none", "phase", "ratio")
+
+
+def _kspace_mask(E):
+    for op in getattr(E, "ops", [E]):
+        if getattr(op, "OP_KIND", None) == "kspace_diag" and torch.is_tensor(op.mask):
+            return op.mask
+    raise ValueError("no k-space mask in E")
+
+
+def kspace_hybrid(y, E, side_k, align="none", eps=1e-3):
+    """The K-SPACE HYBRID (2026-11-30): the target's measured lines where it has them, the GUIDE's
+    coil k-space everywhere else, coil-combined with E's maps:
+
+        x = S^H F^-1 ( y + (1 - M) k_g' )
+
+    -- the null space of E filled by the guide, the measured lines kept exactly. `side_k` is the
+    guide's FULLY-sampled multicoil k-space on the same grid (B, C, H, W). `align` matches the
+    guide to the target first, from what the TEST-TIME measurement has (the target's own ACS
+    block, the guide's same centre lines), as one per-pixel factor on every coil image of the
+    guide, c_g <- r c_g:
+      "none"    r = 1: the raw splice (phase and scale seams between the two scans included)
+      "phase"   r = alpha e^{i (arg l_t - arg l_g)}: the guide rotated into the target's
+                low-resolution phase, scaled by one least-squares alpha per image
+      "ratio"   r = l_t conj(l_g) / (|l_g|^2 + eps max|l_g|^2): the low-resolution COMPLEX ratio,
+                so the guide's low-frequency contrast becomes the target's (a low-res contrast
+                transfer), its high frequencies kept
+    with l_t, l_g the target's / guide's ACS-block images under E's maps."""
+    from training.recon import operator_maps
+    if align not in HYBRID_ALIGN:
+        raise ValueError(f"align must be one of {HYBRID_ALIGN}, got {align!r}")
+    S = operator_maps(E)
+    m = _kspace_mask(E).to(y.real.dtype)
+    side_k = side_k.to(y)
+    c_g = ifftc(side_k)
+    if align != "none":
+        acs = acs_lines_mask(y, E).to(y.real.dtype)
+        lt = (S.conj() * ifftc(y * acs)).sum(1, keepdim=True)
+        lg = (S.conj() * ifftc(side_k * acs)).sum(1, keepdim=True)
+        if align == "phase":
+            ph = torch.sgn(lt * lg.conj())
+            alpha = ((lt.conj() * lg).sum((-3, -2, -1), keepdim=True).abs()
+                     / lg.abs().pow(2).sum((-3, -2, -1), keepdim=True).clamp_min(1e-30))
+            r = alpha * ph
+        else:
+            p = lg.abs().pow(2)
+            floor = eps * p.flatten(1).amax(1).reshape(-1, 1, 1, 1)
+            r = lt * lg.conj() / (p + floor)
+        c_g = c_g * r
+    k = y + (1.0 - m) * fftc(c_g)
+    return (S.conj() * ifftc(k)).sum(1, keepdim=True)
 
 
 def bridge_start(y, E, source="adjoint", guide_image=None):
