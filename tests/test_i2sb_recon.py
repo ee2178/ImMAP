@@ -741,8 +741,9 @@ def test_crop_to_batch():
     x0, x1, y, E, sn, org, gt, guide, kappa, dc = _crop_stack(parts, (24, 20), kfn)
     assert x0.shape == x1.shape == org.shape == gt.shape == (4, 1, 24, 20)
     assert y is None and E is None and guide is None and sn.shape == (4,)
-    # each slice's own measurement and full shape, for the training-time CG step
-    assert [d[:2] for d in dc] == [("y", "E")] * 2 and all(d[2] == (2, 1, H, H) for d in dc)
+    # each slice's own measurement and UNCROPPED x0, for the training-time CG step
+    assert [d[:2] for d in dc] == [("y", "E")] * 2
+    assert all(d[2] is p[0] for d, p in zip(dc, parts))
     full = torch.cat([kfn(p[1]) for p in parts])
     assert torch.allclose(kappa, full), "kappa must come from the uncropped x1"
     assert torch.equal(x0[2:], parts[1][0][..., 4:28, 6:26])   # the centre crop, in order
@@ -986,7 +987,8 @@ def test_offline_pairs_carry_a_consistent_measurement():
 
 def test_train_dc_is_the_sampler_step_with_the_implicit_gradient():
     """_train_dc's forward is cg_data_consistency; its (implicit) gradient matches backprop
-    through a converged CG; and the cropped path is the full-grid solve of the zero-padded crop."""
+    through a converged CG; and the cropped path is the full-grid solve of the crop pasted into
+    the slice's full target x0."""
     from sb.i2sb_recon import cg_data_consistency
     from solvers.cg import batched_cg
     from training.contrast_transfer import _center_crop
@@ -998,7 +1000,7 @@ def test_train_dc_is_the_sampler_step_with_the_implicit_gradient():
     # a well-conditioned lam, so both solves converge in float32 (at lam 1e-2 the two gradients
     # still agree to ~0.3%, the float32 CG floor -- measured, 2026-11-25)
     lam, it = 1e-1, 60
-    out = _train_dc(pred, [(y, E, x0.shape)], None, lam, it)
+    out = _train_dc(pred, [(y, E, x0)], None, lam, it)
     assert torch.allclose(out, cg_data_consistency(pred.detach(), y, E, lam, it), atol=1e-5)
     w = torch.randn_like(x0)
     (g_imp,) = torch.autograd.grad((out.conj() * w).real.sum(), pred)
@@ -1007,15 +1009,46 @@ def test_train_dc_is_the_sampler_step_with_the_implicit_gradient():
     (g_ref,) = torch.autograd.grad((ref.conj() * w).real.sum(), pred)
     rel = float((g_imp - g_ref).norm() / g_ref.norm())
     assert rel < 1e-3, rel
-    # cropped: paste at the centre of the full grid, solve there, crop back
+    # cropped: paste at the centre of the full target, solve there, crop back
     c = (16, 20)
     p_c = _center_crop(pred.detach(), c)
-    full = torch.zeros_like(x0)
+    full = x0.clone()
     top, left = (H - 16) // 2, (H - 20) // 2
     full[..., top:top + 16, left:left + 20] = p_c
     want = _center_crop(cg_data_consistency(full, y, E, lam, 7), c)
-    got = _train_dc(p_c, [(y, E, x0.shape)], c, lam, 7)
+    got = _train_dc(p_c, [(y, E, x0)], c, lam, 7)
     assert torch.allclose(got, want, atol=1e-5)
+    # the gradient reaches the crop only (x0 around it is data, not the net's)
+    p_g = p_c.clone().requires_grad_()
+    x0_g = x0.clone().requires_grad_()
+    out = _train_dc(p_g, [(y, E, x0_g)], c, lam, 7)
+    (gp, gx) = torch.autograd.grad(out.abs().pow(2).sum(), (p_g, x0_g), allow_unused=True)
+    assert gp is not None and float(gp.abs().max()) > 0 and gx is None
+
+
+def test_train_dc_leaves_a_perfect_crop_alone():
+    """On consistent data a PERFECT crop comes back unchanged: the crop pasted into the full target
+    is the full target, DC's fixed point -- as a perfect full prediction is for the sampler. The
+    old zero padding (anatomy cut off by the crop set to zero) did not: y disagrees with the zeros
+    and the CG step aliases that into the crop, more at a smaller lam."""
+    from sb.i2sb_recon import cg_data_consistency
+    from training.contrast_transfer import _center_crop
+    from training.i2sb_recon import _offline_pair, _train_dc
+    (b, _) = paired_phantom(1)
+    x0, _, _, E, *_ = _offline_pair(b, "cpu", x1_source="guide", **OFF_KW)
+    y = E.forward(x0)                                        # exactly consistent data
+    c = (H - 8, H - 8)
+    top, left = (H - c[0]) // 2, (H - c[1]) // 2
+    assert float(x0[..., :top, :].abs().max()) > 0, "the phantom must reach past the crop"
+    perfect = _center_crop(x0, c)
+    rel = lambda a: float((a - perfect).norm() / perfect.norm())          # noqa: E731
+    zeros = torch.zeros_like(x0)
+    zeros[..., top:top + c[0], left:left + c[1]] = perfect
+    for lam in (2.0, 0.1):
+        got = _train_dc(perfect, [(y, E, x0)], c, lam, 7)
+        assert rel(got) < 1e-4, (lam, rel(got))
+        old = _center_crop(cg_data_consistency(zeros, y, E, lam, 7), c)
+        assert rel(old) > 100 * max(rel(got), 1e-6), (lam, rel(old), rel(got))
 
 
 def test_training_through_the_cg_step():

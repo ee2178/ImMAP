@@ -342,11 +342,12 @@ def _crop_stack(parts, crop, kappa_fn):
     x0, x1, the guide, gt and the organ mask are centre-cropped to `crop` and stacked. y and E stay
     on each slice's own grid and cannot be stacked, so they come back None: only an
     `image_domain_only` net takes this path. kappa is each slice's own, from its FULL x1.
-    dc: [(y, E, full x0 shape)] per slice, for the training-time CG step (_train_dc).
+    dc: [(y, E, full x0)] per slice, for the training-time CG step (_train_dc): the UNCROPPED x0
+    fills in around each crop there.
     -> (x0, x1, None, None, sigma_n, organ_mask, gt, guide, kappa, dc)"""
     from training.contrast_transfer import _center_crop
     x0, x1, ys, Es, sigma_n, organ, gt, guide = zip(*parts)
-    dc = [(y_, E_, v.shape) for y_, E_, v in zip(ys, Es, x0)]
+    dc = [(y_, E_, v) for y_, E_, v in zip(ys, Es, x0)]
     kap = [kappa_fn(v) for v in x1]
     kappa = None if all(k is None for k in kap) else _cat0(
         [torch.as_tensor(k, device=v.device).reshape(-1) for k, v in zip(kap, x1)])
@@ -360,9 +361,18 @@ def _train_dc(pred, dc, crop, lam, iters):
     """The training-time CG step ("TRAINING-TIME DATA CONSISTENCY"): cg_data_consistency's
     problem solved by `iters` CG iterations from the prediction, differentiated implicitly.
 
-    `dc` is [(y, E, full shape)]: one entry for the whole batch (no crop: pred is on E's grid), or
-    one per slice (crop: each crop pasted at the centre of its slice's full grid, zeros around it,
-    solved there, and cropped back)."""
+    `dc` is [(y, E, full x0)]: one entry for the whole batch (no crop: pred is on E's grid), or
+    one per slice (crop: each crop pasted at the centre of its slice's full TARGET x0, solved
+    there, and cropped back).
+
+    Why x0 around the crop, not zeros (fixed 2026-12-01): the solve runs on the full grid, where y
+    holds the anatomy the crop cut off (368 -> 320 phase-encode columns on the knee). Zeros there
+    disagree with y, and at R = 8 the CG step cannot tell a pixel from its aliases, so part of
+    that disagreement was corrected INSIDE the crop: even a perfect prediction came out 1.4%
+    (lam 2) to 3% (lam 0.1) wrong, and the net was trained to pre-compensate for content it never
+    sees and that the full-grid sampler never has. With x0 around it, a perfect crop is a perfect
+    full image -- DC's fixed point on consistent data --, as a perfect full prediction is at test
+    time. x0 carries no gradient: only the crop is the net's."""
     from solvers.cg import tcg
     from training.contrast_transfer import _center_crop
 
@@ -374,12 +384,12 @@ def _train_dc(pred, dc, crop, lam, iters):
         (y, E, _), = dc
         return solve(pred, y, E)
     out = []
-    for i, (y, E, shape) in enumerate(dc):
+    for i, (y, E, x0_full) in enumerate(dc):
         p = pred[i:i + 1]
-        H, W = shape[-2:]
+        H, W = x0_full.shape[-2:]
         h, w = p.shape[-2:]
         top, left = (H - h) // 2, (W - w) // 2                  # _center_crop's placement
-        full = torch.zeros((1, *shape[1:]), dtype=p.dtype, device=p.device)
+        full = x0_full.detach().to(dtype=p.dtype, device=p.device).clone()
         full[..., top:top + h, left:left + w] = p
         out.append(_center_crop(solve(full, y, E), crop))
     return torch.cat(out, dim=0)
@@ -634,7 +644,7 @@ def train_i2sb_recon(
                 if crop is None:
                     x0, x1, y, E, sigma_n, organ_mask, gt, guide = parts[0]
                     kappa = kappa_fn(x1)
-                    dc = [(y, E, x0.shape)]
+                    dc = [(y, E, x0)]
                 else:
                     x0, x1, y, E, sigma_n, organ_mask, gt, guide, kappa, dc = _crop_stack(
                         parts, crop, kappa_fn)
