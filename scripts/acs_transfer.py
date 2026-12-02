@@ -22,9 +22,15 @@ Step 0, no training:
     ratio(sigma, eps)                          local_gain: a(r) w, a fitted over a Gaussian window
     affine(sigma, eps)                         local_affine (guided filter): a(r) w + b(r)
   (sigma, eps) picked on training slices by the in-anatomy complex nrmse.
-Step 1: AcsContrastTransfer, started AT the best ratio transfer (its last layers are zero),
+Step 1 (--method regress, the default): AcsContrastTransfer -- the 0.5M local-affine net, or
+    --arch unet, one full-resolution UNet (--width 32 --levels 4 ~ 1.9M) -- started AT the best
+    ratio transfer (its last layers are zero),
     trained on crops of training slices (L1 on the complex image, + --code-loss x the NCSR code
     error), validated every --val-every steps; net_bestval.ckpt by the in-anatomy nrmse.
+Step 1 (--method i2sb): AcsBridgeTransfer, an I2SB bridge from the guide (--sb-start guide: one
+    ACS-fitted complex gain; ratio: the ratio transfer) to the target, a small ADM UNet on
+    [x_t, x1, x_acs, w_acs]; tau by the gap rule unless --tau; validated on the mean of
+    --sb-samples reverse runs of --sb-nfe steps (seeded, the same draws every validation).
 
     python scripts/acs_transfer.py trained_nets/guided_recon/knee/s4_noise-vlow_supp/ncsr_lpds_R8_g1 \
         --name act_base --cache /gpfs/scratch/.../acs_transfer_cache.pt
@@ -44,7 +50,8 @@ import torch.nn.functional as F
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [REPO, os.path.join(REPO, "scripts")]
 
-from models.contrast_transfer import (AcsContrastTransfer, acs_images, local_affine,  # noqa: E402
+from models.contrast_transfer import (AcsContrastTransfer, acs_images, bridge_endpoints,  # noqa: E402,F401
+                                      build_transfer, local_affine,
                                       local_gain)
 
 KEYS = ("gt", "w", "xa", "wa", "zf", "om")
@@ -185,16 +192,25 @@ def baselines(dev):
 
 
 # ---- training -----------------------------------------------------------------------------------
-def crop_batch(data, B, size, gen, dev):
-    """B size x size crops (even offsets), centred on a random anatomy pixel 80% of the time."""
+def anatomy_coords(data):
+    """Per slice, the (N, 2) CPU tensor of its anatomy pixels -- computed ONCE, so crop_batch does
+    no per-step nonzero (and no host work on the image tensors, which may live on the GPU)."""
+    return [torch.nonzero(s["om"][0, 0].cpu()) for s in data]
+
+
+def crop_batch(data, B, size, gen, dev, coords=None):
+    """B size x size crops (even offsets), centred on a random anatomy pixel 80% of the time.
+    `coords`: anatomy_coords(data); the crops are cut wherever `data` lives (the GPU, after
+    to_device) -- the same draws from `gen` as without it."""
     out = {k: [] for k in ("gt", "w", "xa", "wa")}
     for _ in range(B):
-        s = data[gen.randrange(len(data))]
+        i = gen.randrange(len(data))
+        s = data[i]
         H, W = s["gt"].shape[-2:]
-        if gen.random() < 0.8 and bool(s["om"].any()):
-            ys, xs = torch.nonzero(s["om"][0, 0], as_tuple=True)
-            j = gen.randrange(len(ys))
-            cy, cx = int(ys[j]), int(xs[j])
+        c = coords[i] if coords is not None else torch.nonzero(s["om"][0, 0].cpu())
+        if gen.random() < 0.8 and len(c):
+            j = gen.randrange(len(c))
+            cy, cx = int(c[j, 0]), int(c[j, 1])
         else:
             cy, cx = gen.randrange(H), gen.randrange(W)
         y0 = 2 * (min(max(cy - size // 2, 0), max(H - size, 0)) // 2)
@@ -204,7 +220,22 @@ def crop_batch(data, B, size, gen, dev):
     return {k: torch.cat(v).to(dev) for k, v in out.items()}
 
 
-def train(model, train_data, val_data, codes, dev, a, out_dir):
+def to_device(data, dev):
+    """Every slice's tensors moved to `dev` once (the 2026-12-02 run spent its time on the host
+    cutting crops and copying them over: GPU at 2%)."""
+    return [{k: v.to(dev) for k, v in s.items()} for s in data]
+
+
+def train(model, train_data, val_data, codes, dev, a, out_dir, resume=None, deadline=None,
+          params=None):
+    """Train `model`; checkpoints at every validation (net.ckpt: everything a resume needs, the
+    optimizer and crop RNG included; net_bestval.ckpt: the best val nrmse), history.json then too.
+    `resume`: a net.ckpt to continue from (an older one without optimizer state restarts AdamW
+    with a fresh 1000-step warmup at the schedule's lr). `deadline` (time.time() seconds): stop
+    there with a resumable net.ckpt. `params`: the net's build params, saved with it (default
+    model_params(a)). A net with a training_loss (the I2SB transfer) trains on that.
+    -> True when all a.steps ran."""
+    params = model_params(a) if params is None else params
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     warm = 1000
 
@@ -215,17 +246,53 @@ def train(model, train_data, val_data, codes, dev, a, out_dir):
         return a.lr_min + 0.5 * (a.lr - a.lr_min) * (1 + math.cos(math.pi * q))
 
     gen = random.Random(a.seed)
+    start, best, hist, rewarm = 0, float("inf"), [], None
+    if resume is not None:
+        model.load_state_dict(resume["model_state_dict"])
+        start = int(resume["step"])
+        best = float(resume.get("best", float("inf")))
+        hist = list(resume.get("hist", []))
+        if "optimizer_state_dict" in resume:
+            opt.load_state_dict(resume["optimizer_state_dict"])
+        else:
+            rewarm = start
+        if "gen_state" in resume:
+            gen.setstate(resume["gen_state"])
+        else:
+            gen = random.Random(a.seed + start)
+        print(f"  resumed at step {start} (best val nrmse {best:.4f}"
+              + (", fresh AdamW + warmup" if rewarm is not None else "") + ")", flush=True)
+    coords = anatomy_coords(train_data)
     m = a.margin
-    best, t0, run = float("inf"), time.time(), 0.0
-    hist = []
-    for t in range(a.steps):
+    t0, tlog, run, n_run = time.time(), time.time(), torch.zeros((), device=dev), 0
+
+    def save(t, r=None):
+        ck = dict(model_state_dict=model.state_dict(), params=params, step=t,
+                  val=r or {}, optimizer_state_dict=opt.state_dict(), gen_state=gen.getstate(),
+                  best=best, hist=hist)
+        torch.save(ck, os.path.join(out_dir, "net.ckpt.tmp"))
+        os.replace(os.path.join(out_dir, "net.ckpt.tmp"), os.path.join(out_dir, "net.ckpt"))
+        return ck
+
+    for t in range(start, a.steps):
+        if deadline and time.time() > deadline:
+            save(t)
+            print(f"  time budget reached at step {t}: net.ckpt saved, continue with --resume",
+                  flush=True)
+            return False
+        lr = lr_at(t)
+        if rewarm is not None and t - rewarm < warm:
+            lr *= (t - rewarm + 1) / warm
         for g in opt.param_groups:
-            g["lr"] = lr_at(t)
-        b = crop_batch(train_data, a.batch, a.crop, gen, dev)
-        out = model(b["w"], b["xa"], b["wa"])
-        e = (out - b["gt"])[..., m:-m, m:-m]
-        loss = e.abs().mean() / b["gt"][..., m:-m, m:-m].abs().mean()
-        if a.code_loss:
+            g["lr"] = lr
+        b = crop_batch(train_data, a.batch, a.crop, gen, dev, coords)
+        if hasattr(model, "training_loss"):
+            loss = model.training_loss(b["gt"], b["w"], b["xa"], b["wa"], m)
+        else:
+            out = model(b["w"], b["xa"], b["wa"])
+            e = (out - b["gt"])[..., m:-m, m:-m]
+            loss = e.abs().mean() / b["gt"][..., m:-m, m:-m].abs().mean()
+        if a.code_loss and not hasattr(model, "training_loss"):
             cl = 0.0
             for _, A in codes:
                 c = A(b["gt"])[..., m // 2:-(m // 2), m // 2:-(m // 2)]
@@ -236,29 +303,44 @@ def train(model, train_data, val_data, codes, dev, a, out_dir):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        run += float(loss.detach())
+        run += loss.detach()                       # no host sync per step
+        n_run += 1
+        if a.log_every and (t + 1) % a.log_every == 0:
+            print(f"  step {t + 1:6d}  loss {float(run) / n_run:.4f}  lr {lr:.2e}  "
+                  f"{(time.time() - tlog) / a.log_every:.3f} s/step", flush=True)
+            tlog = time.time()
         if (t + 1) % a.val_every == 0 or t + 1 == a.steps:
             model.eval()
             r = score(lambda s: model(s["w"].to(dev), s["xa"].to(dev), s["wa"].to(dev)),
                       val_data, codes, dev)
             model.train()
-            hist.append(dict(step=t + 1, loss=run / a.val_every, **r))
+            hist.append(dict(step=t + 1, loss=float(run) / max(n_run, 1), **r))
             flag = ""
-            ck = dict(model_state_dict=model.state_dict(), params=model_params(a), step=t + 1,
-                      val=r)
             if r["nrmse"] < best:
                 best, flag = r["nrmse"], "  *best"
-                torch.save(ck, os.path.join(out_dir, "net_bestval.ckpt"))
-            torch.save(ck, os.path.join(out_dir, "net.ckpt"))
-            print(f"  step {t + 1:6d}  loss {run / a.val_every:.4f}  "
+            ck = save(t + 1, r)
+            if flag:
+                torch.save({k: v for k, v in ck.items()
+                            if k not in ("optimizer_state_dict", "gen_state")},
+                           os.path.join(out_dir, "net_bestval.ckpt"))
+            with open(os.path.join(out_dir, "history.json"), "w") as f:
+                json.dump(hist, f, indent=1)
+            print(f"  step {t + 1:6d}  loss {float(run) / max(n_run, 1):.4f}  "
                   + row("", r, codes).strip() + f"  ({time.time() - t0:.0f} s){flag}", flush=True)
-            run = 0.0
-    with open(os.path.join(out_dir, "history.json"), "w") as f:
-        json.dump(hist, f, indent=1)
+            run, n_run = torch.zeros((), device=dev), 0
+            tlog = time.time()
+    return True
 
 
 def model_params(a):
-    return dict(width=a.width, levels=a.levels, down=a.down, hr_width=a.hr_width,
+    if getattr(a, "method", "regress") == "i2sb":
+        return dict(method="i2sb", start=a.sb_start, tau=a.tau, nfe=a.sb_nfe,
+                    n_samples=a.sb_samples or 1, sigma=a.sigma, eps=a.eps,
+                    model_channels=a.sb_width,
+                    channel_mult=[int(c) for c in str(a.sb_mult).split(",")],
+                    num_res_blocks=a.sb_res_blocks, image_size=a.crop)
+    return dict(arch=getattr(a, "arch", "affine"), width=a.width, levels=a.levels, down=a.down,
+                hr_width=a.hr_width,
                 hr_depth=a.hr_depth, sigma=a.sigma, eps=a.eps)
 
 
@@ -270,8 +352,8 @@ def panel(val_data, fns, path, n=3):
     fig, ax = plt.subplots(n, len(names) + 1, figsize=(2.2 * (len(names) + 1), 2.6 * n))
     for i in range(n):
         s = val_data[i]
-        gt = s["gt"][0, 0].abs()
-        ys, xs = torch.nonzero(s["om"][0, 0], as_tuple=True)
+        gt = s["gt"][0, 0].abs().cpu()
+        ys, xs = torch.nonzero(s["om"][0, 0].cpu(), as_tuple=True)
         box = ((int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1)
                if len(ys) else (0, gt.shape[0], 0, gt.shape[1]))
         vmax = float(torch.quantile(gt[box[0]:box[1], box[2]:box[3]].flatten(), 0.995))
@@ -304,12 +386,31 @@ def main():
     p.add_argument("--slices", default="12:25")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--baselines-only", action="store_true")
+    p.add_argument("--skip-baselines", action="store_true",
+                   help="no step 0 (needs --sigma and --eps, the ratio transfer to start from)")
     # the net
     p.add_argument("--width", type=int, default=32)
     p.add_argument("--levels", type=int, default=3)
     p.add_argument("--down", type=int, default=4)
     p.add_argument("--hr-width", type=int, default=32)
     p.add_argument("--hr-depth", type=int, default=4)
+    p.add_argument("--method", choices=("regress", "i2sb"), default="regress",
+                   help="regress: AcsContrastTransfer; i2sb: AcsBridgeTransfer (the bridge)")
+    p.add_argument("--arch", choices=("affine", "unet"), default="affine",
+                   help="regress: the 0.5M local-affine net, or one full-res UNet (--width "
+                        "--levels; 32 x 4 ~ 1.9M)")
+    p.add_argument("--sb-start", choices=("guide", "ratio"), default="guide",
+                   help="i2sb: x1 = the guide (one ACS-fitted complex gain) or the ratio transfer")
+    p.add_argument("--tau", type=float, default=None,
+                   help="i2sb: bridge temperature (slice-relative units); default: the gap rule "
+                        "on the training slices, 1.28 x rms(x0 - x1) / 2 in the anatomy")
+    p.add_argument("--sb-nfe", type=int, default=None, help="i2sb: reverse steps (default 20)")
+    p.add_argument("--sb-samples", type=int, default=None,
+                   help="i2sb: reverse runs averaged per output (default 1; with --eval-only it "
+                        "overrides the trained net's)")
+    p.add_argument("--sb-width", type=int, default=32, help="i2sb: ADM model_channels")
+    p.add_argument("--sb-mult", default="1,2,2,4", help="i2sb: ADM channel_mult")
+    p.add_argument("--sb-res-blocks", type=int, default=2, help="i2sb: ADM num_res_blocks")
     p.add_argument("--sigma", type=float, default=None, help="default: the best ratio's")
     p.add_argument("--eps", type=float, default=None, help="default: the best ratio's")
     # training
@@ -321,11 +422,29 @@ def main():
     p.add_argument("--lr-min", type=float, default=1e-5)
     p.add_argument("--code-loss", type=float, default=0.0)
     p.add_argument("--val-every", type=int, default=5000)
+    p.add_argument("--log-every", type=int, default=1000, help="loss + s/step line; 0 = off")
+    # running it
+    p.add_argument("--resume", action="store_true",
+                   help="continue from <out>/net.ckpt if there is one (step 0 is skipped; the "
+                        "net's own sigma / eps are kept)")
+    p.add_argument("--eval-only", action="store_true",
+                   help="no training: the step-1 summary and val panel of <out>/net_bestval.ckpt")
+    p.add_argument("--deadline", type=float, default=0,
+                   help="time.time() seconds: stop there with a resumable net.ckpt (0 = none)")
+    p.add_argument("--threads", type=int, default=None,
+                   help="torch CPU threads (default: OMP_NUM_THREADS, else 4) -- torch's default "
+                        "is every core of the NODE, which oversubscribes a cgroup's few")
+    p.add_argument("--data-device", default="auto",
+                   help="where the cached slices live while training: auto (the GPU when there "
+                        "is one), cpu, cuda")
     a = p.parse_args()
+    if a.method == "i2sb" and a.code_loss:
+        p.error("--code-loss is a regression option (the bridge trains on its own x0 loss)")
 
     import dump_eval as de
     from evaluation.tasks import EVAL_KSPACE_TYPE, force_organ_mask
 
+    torch.set_num_threads(a.threads or int(os.environ.get("OMP_NUM_THREADS") or 4))
     os.chdir(REPO)
     torch.manual_seed(a.seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -347,6 +466,31 @@ def main():
     train_data, val_data = train_data[:a.n_train], val_data[:a.n_val]
     print(f"{type(net).__name__} @ step {step}: {len(train_data)} train / {len(val_data)} val "
           f"slices, {tuple(train_data[0]['gt'].shape[-2:])}", flush=True)
+    ddev = dev if a.data_device == "auto" else torch.device(a.data_device)
+    if ddev.type != "cpu":
+        t0 = time.time()
+        train_data, val_data = to_device(train_data, ddev), to_device(val_data, ddev)
+        print(f"slices on {ddev} ({time.time() - t0:.0f} s)", flush=True)
+
+    out_dir = os.path.join(os.path.dirname(os.path.normpath(a.run)), a.name)
+    resume = None
+    if a.resume and os.path.exists(os.path.join(out_dir, "net.ckpt")):
+        resume = torch.load(os.path.join(out_dir, "net.ckpt"), map_location=dev,
+                            weights_only=False)
+        if "best" not in resume:                  # a net.ckpt from before 2026-12-02's fix
+            bv = os.path.join(out_dir, "net_bestval.ckpt")
+            resume["best"] = (torch.load(bv, map_location="cpu", weights_only=False)["val"]
+                              ["nrmse"] if os.path.exists(bv) else float("inf"))
+    own = resume if resume is not None else (
+        torch.load(os.path.join(out_dir, "net_bestval.ckpt"), map_location="cpu",
+                   weights_only=False) if a.eval_only else None)
+    params = None
+    if own is not None:                           # the trained net's own architecture
+        params = dict(own["params"])
+        a.sigma, a.eps = params.get("sigma"), params.get("eps")
+        if params.get("method") == "i2sb" and a.eval_only:
+            params.update({k: v for k, v in (("n_samples", a.sb_samples), ("nfe", a.sb_nfe))
+                           if v is not None})
 
     codes = []
     for li in a.layers:
@@ -355,42 +499,66 @@ def main():
             q.requires_grad_(False)
         codes.append((li, A))
 
-    # ---- step 0
+    # ---- step 0 (skipped when continuing a trained net: its sigma / eps are its own)
     fixed, grid = baselines(dev)
-    sel = train_data[:a.n_select]
-    print(f"\n#### step 0: picking (sigma, eps) on {len(sel)} training slices (in-anatomy nrmse)")
-    pick = {}
-    for key, fn in grid.items():
-        r = score(fn, sel, [], dev)
-        print(f"  {key[0]:<7} sigma {key[1]:>3}  eps {key[2]:<6g}  nrmse {r['nrmse']:.4f}  "
-              f"psnr {r['psnr']:.2f}", flush=True)
-        if key[0] not in pick or r["nrmse"] < pick[key[0]][1]:
-            pick[key[0]] = (key, r["nrmse"])
-    print(f"\n#### step 0 on {len(val_data)} val slices")
-    print(header(codes))
-    for name, fn in fixed.items():
-        print(row(name, score(fn, val_data, codes, dev), codes), flush=True)
-    for kind, (key, _) in pick.items():
-        print(row(f"{kind} (sigma {key[1]}, eps {key[2]:g})", score(grid[key], val_data, codes,
-                                                                     dev), codes), flush=True)
-    if a.baselines_only:
-        return
+    if a.skip_baselines and (a.sigma is None or a.eps is None):
+        p.error("--skip-baselines needs --sigma and --eps")
+    if own is None and not a.skip_baselines:
+        sel = train_data[:a.n_select]
+        print(f"\n#### step 0: picking (sigma, eps) on {len(sel)} training slices "
+              f"(in-anatomy nrmse)")
+        pick = {}
+        for key, fn in grid.items():
+            r = score(fn, sel, [], dev)
+            print(f"  {key[0]:<7} sigma {key[1]:>3}  eps {key[2]:<6g}  nrmse {r['nrmse']:.4f}  "
+                  f"psnr {r['psnr']:.2f}", flush=True)
+            if key[0] not in pick or r["nrmse"] < pick[key[0]][1]:
+                pick[key[0]] = (key, r["nrmse"])
+        print(f"\n#### step 0 on {len(val_data)} val slices")
+        print(header(codes))
+        for name, fn in fixed.items():
+            print(row(name, score(fn, val_data, codes, dev), codes), flush=True)
+        for kind, (key, _) in pick.items():
+            print(row(f"{kind} (sigma {key[1]}, eps {key[2]:g})",
+                      score(grid[key], val_data, codes, dev), codes), flush=True)
+        if a.baselines_only:
+            return
+        _, sig, eps = pick["ratio"][0]
+        a.sigma = sig if a.sigma is None else a.sigma
+        a.eps = eps if a.eps is None else a.eps
 
     # ---- step 1
-    _, sig, eps = pick["ratio"][0]
-    a.sigma = sig if a.sigma is None else a.sigma
-    a.eps = eps if a.eps is None else a.eps
-    out_dir = os.path.join(os.path.dirname(os.path.normpath(a.run)), a.name)
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "args.json"), "w") as f:
-        json.dump(dict(vars(a), ncsr_step=step), f, indent=1)
-    model = AcsContrastTransfer(**model_params(a)).to(dev)
-    print(f"\n#### step 1: {model.extra_repr()} -> {out_dir}")
-    print(f"  code loss {a.code_loss:g} on layers {a.layers}; {a.steps} steps, batch {a.batch}, "
-          f"crop {a.crop}", flush=True)
-    train(model, train_data, val_data, codes, dev, a, out_dir)
+    if params is None:
+        if a.method == "i2sb":
+            a.sb_nfe = a.sb_nfe or 20
+            if a.tau is None:                     # the gap rule, in the bridge's own units
+                se = s2 = 0.0
+                for s in train_data[:a.n_select]:
+                    x1, _, rx = bridge_endpoints(s["w"].to(dev), s["xa"].to(dev),
+                                                 s["wa"].to(dev), a.sb_start, a.sigma, a.eps)
+                    om = s["om"].to(dev)
+                    se += float(((s["gt"].to(dev) / rx - x1).abs().pow(2) * om).sum())
+                    s2 += float(om.sum())
+                a.tau = float(f"{1.28 * (se / max(s2, 1.0)) ** 0.5 / 2:.4g}")
+                print(f"  bridge tau {a.tau:g} (gap rule on {a.n_select} training slices, "
+                      f"start {a.sb_start})", flush=True)
+        params = model_params(a)
+    model = build_transfer(params).to(dev)
+    if not a.eval_only:
+        if resume is None:
+            with open(os.path.join(out_dir, "args.json"), "w") as f:
+                json.dump(dict(vars(a), ncsr_step=step), f, indent=1)
+        print(f"\n#### step 1: {model.extra_repr()} -> {out_dir}")
+        print(f"  code loss {a.code_loss:g} on layers {a.layers}; {a.steps} steps, batch "
+              f"{a.batch}, crop {a.crop}", flush=True)
+        done = train(model, train_data, val_data, codes, dev, a, out_dir, resume=resume,
+                     deadline=a.deadline or None, params=params)
+        if not done:
+            return
 
-    ck = torch.load(os.path.join(out_dir, "net_bestval.ckpt"), weights_only=False)
+    ck = torch.load(os.path.join(out_dir, "net_bestval.ckpt"), map_location=dev,
+                    weights_only=False)
     model.load_state_dict(ck["model_state_dict"])
     model.eval()
     parts = {}
@@ -405,12 +573,17 @@ def main():
         return parts[k][i]
     print(f"\n#### step 1, best val (step {ck['step']}), on {len(val_data)} val slices")
     print(header(codes))
-    for name, i in (("net: ratio start (a0 w)", 1), ("net: affine part", 2), ("net: x_syn", 0)):
+    for i in (1, 2, 0):
+        if model.part_names[i] is None:
+            continue
+        name = "net: " + model.part_names[i]
         print(row(name, score(lambda s: part(s, i), val_data, codes, dev), codes), flush=True)
-    rkey = pick["ratio"][0]
+    rkey = ("ratio", a.sigma, a.eps)
+    ratio = (lambda s: s["w"].to(dev) * local_gain(s["wa"].to(dev), s["xa"].to(dev), a.sigma,
+                                                   a.eps))
     panel(val_data, {"guide": lambda s: s["w"], "x_acs": lambda s: s["xa"],
                      "zero-filled": lambda s: s["zf"],
-                     f"ratio s{rkey[1]}": lambda s: grid[rkey](s).cpu(),
+                     f"ratio s{rkey[1]:g}": lambda s: ratio(s).cpu(),
                      "net x_syn": lambda s: part(s, 0).cpu()},
           os.path.join(out_dir, "val_panel.png"))
     print(f"panel: {os.path.join(out_dir, 'val_panel.png')}")

@@ -204,19 +204,37 @@ class AcsContrastTransfer(nn.Module):
     residual is there for what a smooth map cannot do (fat suppressed in one place, not another
     within a window). Both last layers start at zero, so an untrained net IS the ratio-image
     transfer. Scale: inputs are divided by the slice's rms (w_acs for the guide, x_acs for the
-    target), outputs multiplied back, so the net never sees absolute intensities."""
+    target), outputs multiplied back, so the net never sees absolute intensities.
 
-    def __init__(self, width=32, levels=3, down=4, hr_width=32, hr_depth=4, sigma=8.0, eps=0.01):
+    arch="unet" (2026-12-02) drops the affine structure: ONE full-resolution UNet (`width`,
+    `levels`; 32 x 4 levels ~ 1.9M parameters) on the same normalized inputs predicts a residual
+    over the ratio start, x_syn = a0 w + U(w, w_acs, x_acs, a0 w). The 0.5M affine net's output is
+    blurred where PD edges do not predict PDFS ones (it falls back on its low-res offset dB); this
+    is the plain capacity test. `down`, `hr_width`, `hr_depth` are unused by it."""
+
+    def __init__(self, width=32, levels=3, down=4, hr_width=32, hr_depth=4, sigma=8.0, eps=0.01,
+                 arch="affine"):
         super().__init__()
+        if arch not in ("affine", "unet"):
+            raise ValueError(f"arch must be 'affine' or 'unet', got {arch!r}")
+        self.arch = arch
         self.down, self.sigma, self.eps = int(down), float(sigma), float(eps)
-        self.low = _TinyUNet(8, 4, int(width), int(levels))
-        hr, c = [], 6
-        for _ in range(int(hr_depth) - 1):
-            hr += [nn.Conv2d(c, int(hr_width), 3, padding=1, padding_mode="reflect"), nn.ReLU()]
-            c = int(hr_width)
-        hr.append(nn.Conv2d(c, 2, 3, padding=1, padding_mode="reflect"))
-        self.high = nn.Sequential(*hr)
-        for head in (self.low.head, hr[-1]):
+        if arch == "unet":
+            self.net = _TinyUNet(8, 2, int(width), int(levels))
+            heads = (self.net.head,)
+            self.part_names = ("x_syn", "ratio start (a0 w)", None)
+        else:
+            self.low = _TinyUNet(8, 4, int(width), int(levels))
+            hr, c = [], 6
+            for _ in range(int(hr_depth) - 1):
+                hr += [nn.Conv2d(c, int(hr_width), 3, padding=1, padding_mode="reflect"),
+                       nn.ReLU()]
+                c = int(hr_width)
+            hr.append(nn.Conv2d(c, 2, 3, padding=1, padding_mode="reflect"))
+            self.high = nn.Sequential(*hr)
+            heads = (self.low.head, hr[-1])
+            self.part_names = ("x_syn", "ratio start (a0 w)", "affine part")
+        for head in heads:
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
 
@@ -228,6 +246,10 @@ class AcsContrastTransfer(nn.Module):
         a0 = local_gain(wa, xa, self.sigma, self.eps)
         x0 = a0 * w
         f = _ri(w / rw, wa / rw, xa / rx, x0 / rx)
+        if self.arch == "unet":
+            r = self.net(f)
+            out = (x0 + torch.complex(r[:, 0:1], r[:, 1:2]) * rx).reshape(shape)
+            return (out, x0.reshape(shape), x0.reshape(shape)) if return_parts else out
         lo = self.low(F.avg_pool2d(f, self.down, ceil_mode=True)) if self.down > 1 else self.low(f)
         lo = F.interpolate(lo, size=(H, W), mode="bilinear", align_corners=False)
         dA = torch.complex(lo[:, 0:1], lo[:, 1:2]) * (rx / rw)
@@ -240,7 +262,125 @@ class AcsContrastTransfer(nn.Module):
 
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
-        return f"down={self.down}, sigma={self.sigma}, eps={self.eps}, params={n}"
+        return (f"arch={self.arch}, " + (f"down={self.down}, " if self.arch == "affine" else "")
+                + f"sigma={self.sigma}, eps={self.eps}, params={n}")
+
+
+def bridge_endpoints(guide, x_acs, w_acs, start="guide", sigma=2.0, eps=0.01):
+    """(x1, cond, rx) of AcsBridgeTransfer, everything in units of the slice's target scale
+    rx = rms(x_acs) (test-time computable, so tau is slice-relative):
+
+        start "guide"   x1 = c w / rx, c the complex least-squares gain of w_acs onto x_acs (one
+                        number: the guide's global scale and phase put on the target's)
+        start "ratio"   x1 = a0 w / rx, the ratio-image transfer (local_gain, sigma / eps)
+        cond            planar [x1, x_acs / rx, w_acs / rms(w_acs)]  (6 real channels)
+    """
+    rw, rx = _ms(w_acs).sqrt().clamp_min(1e-12), _ms(x_acs).sqrt().clamp_min(1e-12)
+    if start == "guide":
+        c = ((x_acs * w_acs.conj()).sum(dim=(-3, -2, -1), keepdim=True)
+             / w_acs.abs().pow(2).sum(dim=(-3, -2, -1), keepdim=True).clamp_min(1e-30))
+        x1 = c * guide / rx
+    elif start == "ratio":
+        x1 = local_gain(w_acs, x_acs, sigma, eps) * guide / rx
+    else:
+        raise ValueError(f"start must be 'guide' or 'ratio', got {start!r}")
+    return x1, _ri(x1, x_acs / rx, w_acs / rw), rx
+
+
+class AcsBridgeTransfer(nn.Module):
+    """I2SB CONTRAST TRANSFER conditioned on the ACS (2026-12-02): a Brownian bridge from the
+    guide (PD) to the target contrast (PDFS), x1 = the guide, x0 = the target, both in units of
+    the slice's rms(x_acs) (bridge_endpoints). The regressor is the repo's ADM UNet (SBUnet), sized
+    small, on [x_t, x1, x_acs, w_acs] (8 real channels): the ACS pair tells it this scan's
+    fat suppression, which the guide alone cannot. No measurement beyond the ACS enters, so the
+    output stays a GUIDE, independent of y's outer lines.
+
+    Training: training_loss() -- x0-regression MSE at a uniform random bridge step (I2SB's).
+    Inference: forward() runs the reverse bridge (`nfe` steps, ddpm posterior) `n_samples` times
+    and returns their MEAN (one sample can hallucinate fine detail a downstream net would trust);
+    in eval mode the noise is seeded (`sample_seed`), so every validation sees the same draws.
+    return_parts: (mean, x1, the first sample)."""
+
+    part_names = ("x_syn (mean of samples)", "bridge start x1", "one sample")
+
+    def __init__(self, start="guide", tau=0.19, nfe=20, n_samples=1, sigma=2.0, eps=0.01,
+                 model_channels=32, num_res_blocks=2, channel_mult=(1, 2, 2, 4),
+                 attention_resolutions=(), image_size=256, n_points=1000, sample_seed=0):
+        super().__init__()
+        from models.sb_unet import SBUnet
+        self.start, self.tau, self.nfe = start, float(tau), int(nfe)
+        self.n_samples, self.sigma, self.eps = int(n_samples), float(sigma), float(eps)
+        self.n_points, self.sample_seed = int(n_points), int(sample_seed)
+        self.unet = SBUnet(C=8, out_channels=2, model_channels=int(model_channels),
+                           num_res_blocks=int(num_res_blocks),
+                           channel_mult=tuple(int(m) for m in channel_mult),
+                           attention_resolutions=tuple(attention_resolutions),
+                           image_size=int(image_size), kind="brownian", tau=self.tau,
+                           n_points=self.n_points)          # its output conv starts at zero
+        self._sched = {}
+
+    def sched(self, device):
+        from sb.base import build_schedule
+        key = str(device)
+        if key not in self._sched:
+            self._sched[key] = build_schedule(kind="brownian", tau=self.tau,
+                                              n_points=self.n_points, device=device)
+        return self._sched[key]
+
+    def predict(self, x_t, step, cond):
+        out, _ = self.unet(torch.cat([_ri(x_t), cond], 1), step=step)
+        return torch.complex(out[:, 0:1], out[:, 1:2])
+
+    def training_loss(self, gt, guide, x_acs, w_acs, margin=0):
+        """One I2SB step: x_t on the bridge between the target and x1 at a random step, the x0
+        prediction's MSE relative to the target's energy (both inside a `margin` border)."""
+        from sb.base import forward_sample, n_steps
+        x1, cond, rx = bridge_endpoints(guide, x_acs, w_acs, self.start, self.sigma, self.eps)
+        x0 = gt / rx
+        sch = self.sched(x0.device)
+        step = torch.randint(0, n_steps(sch), (x0.shape[0],), device=x0.device)
+        pred = self.predict(forward_sample(sch, step, x0, x1), step, cond)
+        m = int(margin)
+        sl = (Ellipsis, slice(m, -m or None), slice(m, -m or None))
+        return (pred - x0)[sl].abs().pow(2).mean() / x0[sl].abs().pow(2).mean().clamp_min(1e-30)
+
+    @torch.no_grad()
+    def forward(self, guide, x_acs, w_acs, return_parts=False):
+        from sb.base import reverse_sample
+        shape = guide.shape
+        g, xa, wa = (t.reshape(-1, 1, *shape[-2:]) for t in (guide, x_acs, w_acs))
+        x1, cond, rx = bridge_endpoints(g, xa, wa, self.start, self.sigma, self.eps)
+        sch = self.sched(x1.device)
+
+        def fn(x_t, step):
+            return self.predict(x_t, torch.full((x_t.shape[0],), int(step), device=x_t.device,
+                                                dtype=torch.long), cond)
+        devs = [x1.device] if x1.device.type == "cuda" else []
+        outs = []
+        with torch.random.fork_rng(devices=devs, enabled=not self.training):
+            if not self.training:
+                torch.manual_seed(self.sample_seed)
+            for _ in range(max(self.n_samples, 1)):
+                outs.append(reverse_sample(sch, fn, x1, nfe=self.nfe, verbose=False)[0])
+        mean = torch.stack(outs).mean(0)
+        out = (mean * rx).reshape(shape)
+        if return_parts:
+            return out, (x1 * rx).reshape(shape), (outs[0] * rx).reshape(shape)
+        return out
+
+    def extra_repr(self):
+        n = sum(p.numel() for p in self.parameters())
+        return (f"start={self.start}, tau={self.tau:g}, nfe={self.nfe}, n_samples={self.n_samples}"
+                f", params={n}")
+
+
+def build_transfer(params):
+    """A checkpoint's `params` -> its transfer net: method "i2sb" -> AcsBridgeTransfer, else
+    AcsContrastTransfer (checkpoints from before 2026-12-02 carry no method / arch)."""
+    p = dict(params)
+    if p.pop("method", "regress") == "i2sb":
+        return AcsBridgeTransfer(**p)
+    return AcsContrastTransfer(**p)
 
 
 def load_frozen_transfer(spec):
