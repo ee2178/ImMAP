@@ -138,7 +138,8 @@ if [ "${TAU_FILE}" != "-" ] && [ ! -f "${TAU_FILE}" ]; then
         --json "${TAU_FILE}" || die "calibration failed"
     regenerate
 fi
-python -c "import json,sys; i=json.load(open(sys.argv[1]))['i2sb']; print(f\"[i2sb-knee] x1={i['x1_source']} tau={i['tau']} tau_scale={i['tau_scale']}\")" "${BASE_CONFIG}"
+# (a plain recon cell -- bigpurple/guided_recon_knee.sbatch -- has no bridge: just its task)
+python -c "import json,sys; c=json.load(open(sys.argv[1])); i=c.get('i2sb'); print(f\"[i2sb-knee] x1={i['x1_source']} tau={i['tau']} tau_scale={i['tau_scale']}\" if i else f\"[i2sb-knee] task {c['task']} (no bridge)\")" "${BASE_CONFIG}"
 
 RUN_DIR="$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['paths']['save_dir'])" "${BASE_CONFIG}")"
 if [ "${FORCE_RESTART}" = "1" ] && [ -d "${RUN_DIR}" ]; then

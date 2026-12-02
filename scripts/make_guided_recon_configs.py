@@ -261,10 +261,28 @@ JOINT_LGGS_PARAMS = dict(K=30, K0=10, M=169, P=7, s=2, Mh=64, window=15, lam0=1e
 # schedule; leave-one-out 7x7 self window, 11x11 guide window, beta starting at 1/2. Complex
 # attention transforms; the PD guide's keys through their own W_phi^g (separate_guide_w, the
 # untied-per-contrast setting that has worked best for LGGS).
+# One knee training step, K = 30, A100 80GB (bench_ncsr.py, 2026-12-01; LGGS's is 0.27 s):
+#   fused path before 2026-12-01 (two real passes)   1.95 s   52.9 GB
+#   one-pass complex kernel (ncsr_lpds.COMPLEX_KERNEL) 1.57 s   30.9 GB   <- this cell
+#   + checkpoint_layers                               2.00 s    5.3 GB
+# 31 GB fits an L40S (48 GB) and a 40 GB A100, so the cell does not checkpoint; set
+# checkpoint_layers=True for a smaller GPU (the same output and gradients, ~27% slower).
+# With its training settings (NCSR_SPEED_TRAINING) and the 15-coil operator, a full step was
+# 1.38 s against TGVN c6's 0.49 s (scripts/time_guided_nets.py, A100). To meet TGVN's budget
+# the cell uses (2026-12-01, both models/ncsr_lpds.py options):
+#   value_channels=32      the attention averages a 32-channel projection of the 169-channel
+#                          code (W_v) and maps it back (W_o): ~5x cheaper window sums
+#   shared_guide_conv      one guide conv A_g for the net: the guide's codes once per forward,
+#                          its prediction once per attention refresh (6 of 30 layers)
+# Measured (A100, K = 30; compiled, E = identity, bench_ncsr.py): neither 1.34 s, value_channels
+# only 0.67 s, shared_guide_conv only 0.95 s, both 0.57 s. Full step with the 15-coil operator
+# (time_guided_nets.py): 0.588 s, 19.1 GB, against TGVN c6 0.488 s and LGGS 0.455 s.
 NCSR_LPDS_PARAMS = dict(K=30, M=169, C=1, P=7, s=2, Mh=32, nheads=1, window=7, guide_window=11,
                         include_center=False, lam0=1e-3, tau0=0.5, theta0=0.0, beta0=0.5,
                         rho0=1.0, degrees=0, prox_degrees=1, dK=5, preproc="kspace",
-                        separate_guide_w=True)
+                        separate_guide_w=True, checkpoint_layers=False,
+                        value_channels=32, shared_guide_conv=True)
+NCSR_SPEED_TRAINING = dict(complex_conv="planar", guided_compile=True)
 
 # How LGGS RUNS, not what it is: each changes no parameter and, to fp roundoff, no output or
 # gradient (checked against the original triton path beside an fp32 noise floor:
@@ -403,8 +421,12 @@ MODELS = {
     # (phase-transported) where LGGS pools ENERGIES. LGGS's dictionary and depth; a narrower
     # attention (Mh 32) and guide window (11) because the prototype gathers offset by offset.
     # Not in DEFAULT_MODELS: launch by name.
+    # Speed (2026-12-01): the one-pass complex window kernel, the compiled glue between it and
+    # the convs (ncsr_lpds.py COMPILED GLUE) and the planar complex conv -- none changes a
+    # parameter or, beyond fp roundoff, an output.
     "ncsr_lpds": dict(task="recon", guided=True, grid_base="mggrouplpds", pad_multiple=2,
-                      model=dict(type="NCSRLPDS", params=NCSR_LPDS_PARAMS)),
+                      model=dict(type="NCSRLPDS", params=NCSR_LPDS_PARAMS),
+                      speed=dict(training=NCSR_SPEED_TRAINING)),
 }
 
 # Depth sweep for TGVN under the reduced budget: width held at E2E-VarNet's (chans 18,

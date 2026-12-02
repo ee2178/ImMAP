@@ -339,6 +339,109 @@ def _wdot(
                      tl.sum(x * y, 1), mask=mask_m)
 
 
+# ---------------------------------------------------------------------------
+#  COMPLEX weights on COMPLEX values, one pass (NCSR-LPDS's Gamma; 2026-12-01)
+# ---------------------------------------------------------------------------
+# Complex64 tensors seen through torch.view_as_real (float32, re / im interleaved):
+#   G  (B, K, HW)  the weights, offset-major as P above: (b, o, n) at b*sgb + o*sgo + 2n
+#   V  (B, HW, C)  the values, CHANNEL-LAST: (b, n, c) at b*svb + n*svn + 2c
+# Channel-last because the window GATHERS pixels: each gathered pixel's channels are then one
+# contiguous run (the real kernels' layout -- a channel-major gather, tried first, measured 1.4x
+# slower than the two real passes it replaced). Both parts of the complex product come from one
+# pass over the window, and channel blocks are a third grid axis, so any C works.
+@_jit
+def _wapply_c(
+    G, V, OUT,
+    stride_gb, stride_go, stride_vb, stride_vn,
+    H, W, HW, C, WIN, PAD,
+    ADJOINT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out_j = sum_o G_{o,j} v_{j+o};  ADJOINT: out_k = sum_o conj(G_{o,k-o}) v_{k-o}."""
+    pid_m = tl.program_id(0)
+    pid_b = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(2)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < HW
+    safe_m = tl.where(mask_m, offs_m, 0)
+    row = safe_m // W
+    col = safe_m % W
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    vmask = mask_m[:, None] & (offs_c < C)[None, :]
+    cbase = pid_b * stride_vb + 2 * offs_c[None, :]
+    acc_r = tl.zeros([BLOCK_M, BLOCK_C], tl.float32)
+    acc_i = tl.zeros([BLOCK_M, BLOCK_C], tl.float32)
+    for i in range(WIN):
+        if ADJOINT:
+            nr = _wrap(row - (i - PAD), H)
+        else:
+            nr = _wrap(row + (i - PAD), H)
+        for j in range(WIN):
+            if ADJOINT:
+                nc = _wrap(col - (j - PAD), W)
+            else:
+                nc = _wrap(col + (j - PAD), W)
+            nn = nr * W + nc
+            if ADJOINT:
+                p_idx = nn                      # the weight of query k - o, slot o
+            else:
+                p_idx = safe_m
+            g_off = pid_b * stride_gb + (i * WIN + j) * stride_go + 2 * p_idx
+            wr = tl.load(G + g_off, mask=mask_m, other=0.0)[:, None]
+            wi = tl.load(G + g_off + 1, mask=mask_m, other=0.0)[:, None]
+            v_off = cbase + nn[:, None].to(tl.int64) * stride_vn
+            vr = tl.load(V + v_off, mask=vmask, other=0.0)
+            vi = tl.load(V + v_off + 1, mask=vmask, other=0.0)
+            if ADJOINT:                         # conj(w) v
+                acc_r += wr * vr + wi * vi
+                acc_i += wr * vi - wi * vr
+            else:                               # w v
+                acc_r += wr * vr - wi * vi
+                acc_i += wr * vi + wi * vr
+    o_off = cbase + safe_m[:, None].to(tl.int64) * stride_vn
+    tl.store(OUT + o_off, acc_r, mask=vmask)
+    tl.store(OUT + o_off + 1, acc_i, mask=vmask)
+
+
+@_jit
+def _wdot_c(
+    X, Y, DG,
+    stride_gb, stride_go, stride_vb, stride_vn,
+    H, W, HW, C, WIN, PAD,
+    BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """DG_{o,j} = sum_c x_{j,c} conj(y_{j+o,c}) -- complex, the layouts above."""
+    pid_m = tl.program_id(0)
+    pid_b = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < HW
+    safe_m = tl.where(mask_m, offs_m, 0)
+    row = safe_m // W
+    col = safe_m % W
+    xrow = pid_b * stride_vb + safe_m[:, None].to(tl.int64) * stride_vn
+    for i in range(WIN):
+        nr = _wrap(row + (i - PAD), H)
+        for j in range(WIN):
+            nc = _wrap(col + (j - PAD), W)
+            nn = nr * W + nc
+            yrow = pid_b * stride_vb + nn[:, None].to(tl.int64) * stride_vn
+            acc_r = tl.zeros([BLOCK_M], tl.float32)
+            acc_i = tl.zeros([BLOCK_M], tl.float32)
+            for c0 in range(0, C, BLOCK_C):
+                offs_c = c0 + tl.arange(0, BLOCK_C)
+                vmask = mask_m[:, None] & (offs_c < C)[None, :]
+                x_off = xrow + 2 * offs_c[None, :]
+                y_off = yrow + 2 * offs_c[None, :]
+                xr = tl.load(X + x_off, mask=vmask, other=0.0)
+                xi = tl.load(X + x_off + 1, mask=vmask, other=0.0)
+                yr = tl.load(Y + y_off, mask=vmask, other=0.0)
+                yi = tl.load(Y + y_off + 1, mask=vmask, other=0.0)
+                acc_r += tl.sum(xr * yr + xi * yi, 1)
+                acc_i += tl.sum(xi * yr - xr * yi, 1)
+            g_off = pid_b * stride_gb + (i * WIN + j) * stride_go + 2 * safe_m
+            tl.store(DG + g_off, acc_r, mask=mask_m)
+            tl.store(DG + g_off + 1, acc_i, mask=mask_m)
+
+
 # ===========================================================================
 #  autograd wrappers
 # ===========================================================================
@@ -356,26 +459,49 @@ _KEYS = {
     "_wscores_bwd_dk": ["HW", "WIN", "C", "HAS_IMAG", "USE_KNORM"],
     "_wapply": ["HW", "WIN", "DV", "TRANSPOSE"],
     "_wdot": ["HW", "WIN", "DV"],
+    "_wapply_c": ["HW", "WIN", "C", "ADJOINT"],
+    "_wdot_c": ["HW", "WIN", "C"],
 }
 _TUNED = {}
+# the complex kernels also tile the channels (BLOCK_C): two accumulators per tile, so the
+# query tile x channel tile is capped at 8192 floats
+_CTILES = [(m, c, w) for m, w in _TILES for c in (16, 32, 64) if m * c <= 4096]
+_CFG_C = dict(block_m=64, block_c=32, num_warps=4)
 
 
 def _tuned(name):
     if name not in _TUNED:
-        _TUNED[name] = triton.autotune(
-            configs=[triton.Config({"BLOCK_M": m}, num_warps=w) for m, w in _TILES],
-            key=_KEYS[name])(globals()[name])
+        if name.endswith("_c"):
+            configs = [triton.Config({"BLOCK_M": m, "BLOCK_C": c}, num_warps=w)
+                       for m, c, w in _CTILES]
+        else:
+            configs = [triton.Config({"BLOCK_M": m}, num_warps=w) for m, w in _TILES]
+        _TUNED[name] = triton.autotune(configs=configs, key=_KEYS[name])(globals()[name])
     return _TUNED[name]
 
 
-def _launch(name, HW, B, *args, **meta):
-    """One kernel launch over (query tiles, batch): autotuned, or the fixed _CFG tile."""
+def _launch(name, HW, B, *args, cgrid=None, **meta):
+    """One kernel launch over (query tiles, batch[, channel tiles]): autotuned, or the fixed
+    tile. `cgrid`: the channel count of a complex kernel -- `_wapply_c` also grids over channel
+    tiles; both take BLOCK_C from the config. (Not `C`: the score kernels pass their own
+    constexpr `C` through **meta.)"""
+    tiled = name == "_wapply_c"
     if AUTOTUNE:
-        _tuned(name)[lambda M: (triton.cdiv(HW, M["BLOCK_M"]), B)](*args, **meta)
-    else:
+        if cgrid is None:
+            grid = lambda M: (triton.cdiv(HW, M["BLOCK_M"]), B)                  # noqa: E731
+        else:
+            grid = lambda M: (triton.cdiv(HW, M["BLOCK_M"]), B,                  # noqa: E731
+                              triton.cdiv(cgrid, M["BLOCK_C"]) if tiled else 1)
+        _tuned(name)[grid](*args, **meta)
+    elif cgrid is None:
         bm = _CFG["block_m"]
         globals()[name][(triton.cdiv(HW, bm), B)](*args, BLOCK_M=bm,
                                                   num_warps=_CFG["num_warps"], **meta)
+    else:
+        bm, bc = _CFG_C["block_m"], _CFG_C["block_c"]
+        grid = (triton.cdiv(HW, bm), B, triton.cdiv(cgrid, bc) if tiled else 1)
+        globals()[name][grid](*args, BLOCK_M=bm, BLOCK_C=bc, num_warps=_CFG_C["num_warps"],
+                              **meta)
 
 
 def tuned_configs():
@@ -491,6 +617,108 @@ def window_apply(P, v, H, W, win, transpose=False):
     if _use_kernel(v):
         return _WindowApply.apply(P.contiguous(), v.contiguous(), H, W, win, transpose)
     return window_apply_ref(P, v, H, W, win, transpose)
+
+
+# ---------------------------------------------------------------------------
+#  complex weights on complex values (NCSR-LPDS), channel-major, in place
+# ---------------------------------------------------------------------------
+def _use_kernel_c(t):
+    return HAVE_TRITON and not FORCE_REFERENCE and t.is_cuda and t.dtype == torch.complex64
+
+
+def complex_window_apply_ref(G, x, H, W, win, adjoint=False):
+    """G (B, K, HW), x (B, HW, C) complex, channel-last. out_j = sum_o G_{o,j} x_{j+o};
+    adjoint: out_k = sum_o conj(G_{o,k-o}) x_{k-o}. Offsets row-major, o = i * win + j."""
+    B, HW, C = x.shape
+    x4 = x.reshape(B, H, W, C)
+    out = torch.zeros_like(x4)
+    for o, (dr, dc) in enumerate(_offsets(win)):
+        g = G[:, o].reshape(B, H, W, 1)
+        if adjoint:
+            out = out + torch.roll(g.conj() * x4, shifts=(dr, dc), dims=(1, 2))
+        else:
+            out = out + g * torch.roll(x4, shifts=(-dr, -dc), dims=(1, 2))
+    return out.reshape(B, HW, C)
+
+
+def complex_window_dot_ref(x, y, H, W, win):
+    """DG_{o,j} = sum_c x_{j,c} conj(y_{j+o,c}), channel-last x, y -> (B, K, HW) complex."""
+    B, HW, C = x.shape
+    y4 = y.reshape(B, H, W, C)
+    return torch.stack([(x * torch.roll(y4, shifts=(-dr, -dc), dims=(1, 2))
+                         .reshape(B, HW, C).conj()).sum(-1)
+                        for dr, dc in _offsets(win)], dim=1)
+
+
+def _resolved(t):
+    """view_as_real needs a materialised tensor: no lazy conj (autograd hands those out)."""
+    return t.resolve_conj().contiguous()
+
+
+def _launch_apply_c(G, x, H, W, win, adjoint):
+    B, HW, C = x.shape
+    G, x = _resolved(G), _resolved(x)
+    out = torch.empty_like(x)
+    g, v, o = torch.view_as_real(G), torch.view_as_real(x), torch.view_as_real(out)
+    _launch("_wapply_c", HW, B, g, v, o, g.stride(0), g.stride(1), v.stride(0), v.stride(1),
+            H, W, HW, C, win, (win - 1) // 2, cgrid=C, ADJOINT=bool(adjoint))
+    return out
+
+
+def _launch_dot_c(x, y, H, W, win):
+    B, HW, C = x.shape
+    x, y = _resolved(x), _resolved(y)
+    dG = torch.empty((B, win * win, HW), dtype=x.dtype, device=x.device)
+    g, xv, yv = torch.view_as_real(dG), torch.view_as_real(x), torch.view_as_real(y)
+    _launch("_wdot_c", HW, B, xv, yv, g, g.stride(0), g.stride(1), xv.stride(0), xv.stride(1),
+            H, W, HW, C, win, (win - 1) // 2, cgrid=C)
+    return dG
+
+
+def _capply(G, x, H, W, win, adjoint):
+    if _use_kernel_c(x):
+        return _launch_apply_c(G, x, H, W, win, adjoint)
+    return complex_window_apply_ref(G, x, H, W, win, adjoint)
+
+
+def _cdot(x, y, H, W, win):
+    if _use_kernel_c(x):
+        return _launch_dot_c(x, y, H, W, win)
+    return complex_window_dot_ref(x, y, H, W, win)
+
+
+class _ComplexWindowApply(torch.autograd.Function):
+    """out = Gamma x (adjoint=False) or Gamma^H x, saving only (G, x) -- no copies.
+
+    PyTorch's complex convention (a grad is dL/dRe + i dL/dIm): out = Gamma x gives
+    dx = Gamma^H dout and dG_{o,j} = sum_c dout_j conj(x_{j+o}); out = Gamma^H x gives
+    dx = Gamma dout and dG_{o,j} = sum_c x_j conj(dout_{j+o})."""
+
+    @staticmethod
+    def forward(ctx, G, x, H, W, win, adjoint):
+        _check(H, W, win, x.shape[1])
+        ctx.save_for_backward(G, x)
+        ctx.cfg = (H, W, win, adjoint)
+        return _capply(G, x, H, W, win, adjoint)
+
+    @staticmethod
+    def backward(ctx, dout):
+        G, x = ctx.saved_tensors
+        H, W, win, adjoint = ctx.cfg
+        dout = dout.contiguous()
+        dG = dx = None
+        if ctx.needs_input_grad[1]:
+            dx = _capply(G, dout, H, W, win, not adjoint)
+        if ctx.needs_input_grad[0]:
+            dG = _cdot(x, dout, H, W, win) if adjoint else _cdot(dout, x, H, W, win)
+        return dG, dx, None, None, None, None
+
+
+def complex_window_apply(G, x, H, W, win, adjoint=False):
+    """G (B, W^2, HW) complex weights, x (B, HW, C) complex values, CHANNEL-LAST ->
+    (B, HW, C): Gamma x, or Gamma^H x. One triton pass per call on CUDA complex64
+    (`_wapply_c`), any C; otherwise the torch reference, through the same autograd wrapper."""
+    return _ComplexWindowApply.apply(G, x, H, W, win, bool(adjoint))
 
 
 # ===========================================================================

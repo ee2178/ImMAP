@@ -117,18 +117,22 @@ def test_fused_path_matches_roll_path():
     y = crandn(2, 1, 12, 12, dtype=torch.complex64)
     w = crandn(2, 1, 12, 12, dtype=torch.complex64)
     res = {}
-    for fused, chunk in ((False, 128), (True, 128), (True, 4)):
-        m.FUSED, m._CHUNK = fused, chunk
+    # (fused, chunk, complex kernel): the two-real-pass apply at two chunkings, and the one-pass
+    # complex apply (circulant_window.complex_window_apply; its torch reference on the CPU)
+    keys = ((False, 128, True), (True, 128, False), (True, 4, False), (True, 128, True))
+    for fused, chunk, ck in keys:
+        m.FUSED, m._CHUNK, m.COMPLEX_KERNEL = fused, chunk, ck
         try:
             net = _small_net(M=9, Mh=4, window=3, guide_window=5, separate_guide_w=True)
             x, _ = net(y, guide=w)
             x.abs().pow(2).sum().backward()
-            res[(fused, chunk)] = (x.detach(), {n: p.grad.clone() for n, p in
-                                                net.named_parameters() if p.grad is not None})
+            res[(fused, chunk, ck)] = (x.detach(), {n: p.grad.clone() for n, p in
+                                                    net.named_parameters()
+                                                    if p.grad is not None})
         finally:
-            m.FUSED, m._CHUNK = "auto", 128
-    x0, g0 = res[(False, 128)]
-    for key in ((True, 128), (True, 4)):
+            m.FUSED, m._CHUNK, m.COMPLEX_KERNEL = "auto", 128, True
+    x0, g0 = res[keys[0]]
+    for key in keys[1:]:
         x1, g1 = res[key]
         assert torch.allclose(x0, x1, atol=1e-5), (key, (x0 - x1).abs().max())
         assert g0.keys() == g1.keys()
@@ -213,6 +217,243 @@ def test_checkpoint_changes_nothing():
         assert torch.allclose(a, b, atol=1e-6)
 
 
+def test_complex_window_apply_is_the_roll_apply_with_its_gradient():
+    """circulant_window.complex_window_apply (channel-major complex, one pass): the same map as
+    the roll path's _apply / _apply_adjoint, and its hand-written backward passes gradcheck for
+    G and x, forward and adjoint (torch reference on the CPU -- the wrapper the kernel uses)."""
+    import models.ncsr_lpds as m
+    from models import circulant_window as cw
+    B, h, c, H, W, win = 2, 1, 5, 6, 7, 3
+    offs = window_offsets(win, True)
+    G = rand_G(B, h, win * win, H, W)
+    x = crandn(B, h, c, H, W)
+    for adj in (False, True):
+        ref = (m._apply_adjoint if adj else m._apply)(G, x, offs)
+        xs = x.reshape(B * h, c, H * W).transpose(1, 2).contiguous()     # channel-last
+        got = cw.complex_window_apply(G.reshape(B * h, win * win, H * W), xs, H, W, win, adj)
+        assert torch.allclose(got.transpose(1, 2).reshape(ref.shape), ref, atol=1e-12), adj
+        Gq = G.reshape(B * h, win * win, H * W).clone().requires_grad_()
+        xq = xs.clone().requires_grad_()
+        assert torch.autograd.gradcheck(
+            lambda g, v: cw.complex_window_apply(g, v, H, W, win, adj), (Gq, xq),
+            eps=1e-6, atol=1e-6), adj
+
+
+def test_checkpoint_layers_changes_nothing():
+    """checkpoint_layers: the same output and gradients as the plain loop, on refresh and
+    reuse layers (K 5, dK 2), with and without a self window (window 1, leave-one-out: G_self
+    is None), on the roll path and the fused path (its CPU reference)."""
+    import models.ncsr_lpds as m
+    y = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    w = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    for fused in (False, True):
+        for window in (3, 1):
+            m.FUSED = fused
+            try:
+                res = []
+                for ckl in (False, True):
+                    net = _small_net(K=5, dK=2, M=8, Mh=4, window=window, guide_window=3,
+                                     separate_guide_w=True, checkpoint_layers=ckl)
+                    x, (_, z) = net(y, guide=w)
+                    (x.abs().pow(2).sum() + z.abs().sum()).backward()
+                    res.append((x.detach(), {n: p.grad.clone() for n, p in
+                                             net.named_parameters() if p.grad is not None}))
+            finally:
+                m.FUSED = "auto"
+            (x0, g0), (x1, g1) = res
+            assert torch.allclose(x0, x1, atol=1e-6), (fused, window)
+            assert g0.keys() == g1.keys() and len(g0) > 0
+            for n in g0:
+                assert torch.allclose(g0[n], g1[n], rtol=1e-5, atol=1e-6), \
+                    (fused, window, n, (g0[n] - g1[n]).abs().max())
+
+
+def test_compiled_glue_is_the_eager_sweep():
+    """compile_glue on (aot_eager: dynamo + AOTAutograd, the tracing inductor gets, without
+    code generation): the fused complex path's glue runs compiled -- every piece traced, none
+    fell back -- and the output and every gradient are the eager sweep's. Two heads, so the
+    channel-last per-head layout is exercised; with and without layer checkpointing."""
+    import models.ncsr_lpds as m
+    from models import compile_glue
+    y = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    w = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    for ckl in (False, True):
+        res = []
+        for mode in (None, "aot_eager"):
+            keep = compile_glue.set_mode(mode)
+            m.FUSED = True
+            try:
+                net = _small_net(K=4, dK=2, M=8, Mh=4, nheads=2, window=3, guide_window=3,
+                                 separate_guide_w=True, checkpoint_layers=ckl)
+                x, (_, z) = net(y, guide=w)
+                (x.abs().pow(2).sum() + z.abs().sum()).backward()
+                if mode:
+                    assert m.glue_active(z) and not compile_glue.fell_back(), \
+                        compile_glue.fell_back()
+                res.append((x.detach(), {n: p.grad.clone() for n, p in
+                                         net.named_parameters() if p.grad is not None}))
+            finally:
+                compile_glue.set_mode(keep)
+                m.FUSED = "auto"
+        (x0, g0), (x1, g1) = res
+        assert torch.allclose(x0, x1, atol=1e-5), (ckl, (x0 - x1).abs().max())
+        assert g0.keys() == g1.keys()
+        for n in g0:
+            assert torch.allclose(g0[n], g1[n], rtol=1e-4, atol=1e-5), \
+                (ckl, n, (g0[n] - g1[n]).abs().max())
+
+
+def test_full_width_value_maps_start_as_the_original_net():
+    """value_channels = M: W_v is unitary at init and W_o = W_v^H, so W_o Gamma W_v = Gamma
+    (the weights act on every channel alike, so they commute with any channel mix): the same
+    output as the net without the bottleneck, given the same other weights."""
+    y = crandn(1, 1, 8, 8, dtype=torch.complex64)
+    w = crandn(1, 1, 8, 8, dtype=torch.complex64)
+    base = _small_net(M=8, Mh=4, window=3, guide_window=3)
+    full = _small_net(M=8, Mh=4, window=3, guide_window=3, value_channels=8)
+    missing, unexpected = full.load_state_dict(base.state_dict(), strict=False)
+    assert not unexpected and set(missing) == {"attn.Wv", "attn.Wo"}, (missing, unexpected)
+    with torch.no_grad():
+        assert torch.allclose(base(y, guide=w)[0], full(y, guide=w)[0], atol=1e-5)
+
+
+def test_value_bottleneck_adjoint_is_exact():
+    """<K u, z> = <u, K^H z> for K = I - beta W_o Gamma_zz W_v with a real bottleneck (Mv < M),
+    on the roll path and on the fused path's channel-last maps."""
+    import models.ncsr_lpds as m
+    net = _small_net(M=8, Mh=4, window=3, guide_window=3, value_channels=3, beta0=0.7)
+    L, A = net.layers[0], net.attn
+    with torch.no_grad():
+        A.Wo.copy_(crandn(8, 3, dtype=torch.complex64))          # not tied to W_v
+    B, H, W = 2, 6, 7
+    Gs = rand_G(B, 1, 9, H, W).to(torch.complex64)
+    u = crandn(B, 8, H, W, dtype=torch.complex64)
+    z = crandn(B, 8, H, W, dtype=torch.complex64)
+    beta = L.beta()
+    with torch.no_grad():
+        lhs = (L._K(u, Gs, A, beta).conj() * z).sum()
+        rhs = (u.conj() * L._KH(z, Gs, A, beta)).sum()
+        assert abs(complex(lhs - rhs)) < 1e-4 * abs(complex(lhs)), (lhs, rhs)
+        # the channel-last maps the fused path uses are the same operators
+        g = m._cl_apply(Gs, A.vin_cl(u), A.window, False)
+        ref = A.val_out(L._gamma(Gs, A.val_in(u), A, A.self_offsets, A.window))
+        assert torch.allclose(A.vout_from_cl(g, B, H, W), ref, atol=1e-5)
+        gz = m._cl_apply(Gs, A.vout_h_cl(z, beta), A.window, True)
+        assert torch.allclose(z - A.vin_h_from_cl(gz, B, H, W), L._KH(z, Gs, A, beta),
+                              atol=1e-5)
+
+
+def test_bottleneck_and_shared_guide_conv_fast_path_is_the_eager_sweep():
+    """For the value bottleneck and / or the shared guide conv: the fused channel-last path
+    (eager, and with the compiled dual update) gives the eager roll path's output and every
+    gradient, with and without layer checkpointing; the shared conv leaves no per-layer guide
+    conv, and gradients reach it and the value maps."""
+    import models.ncsr_lpds as m
+    from models import compile_glue
+    y = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    w = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    for kw in (dict(value_channels=4), dict(shared_guide_conv=True),
+               dict(value_channels=4, shared_guide_conv=True)):
+        for ckl in (False, True):
+            res = []
+            for fused, mode in ((False, None), (True, None), (True, "aot_eager")):
+                keep = compile_glue.set_mode(mode)
+                m.FUSED = fused
+                try:
+                    net = _small_net(K=4, dK=2, M=8, Mh=4, window=3, guide_window=3,
+                                     separate_guide_w=True, checkpoint_layers=ckl, **kw)
+                    x, (_, z) = net(y, guide=w)
+                    # a z term that sees z's phase: at init every code sits on the clip
+                    # (|z| = lam), so |z| alone carries no gradient. Same draw for every arm
+                    # (_small_net reseeds, and the forward draws nothing).
+                    cz = crandn(*z.shape, dtype=torch.complex64)
+                    (x.abs().pow(2).sum() + (z * cz).real.sum()).backward()
+                    if mode:
+                        assert not compile_glue.fell_back(), compile_glue.fell_back()
+                    res.append((x.detach(), {n: p.grad.clone() for n, p in
+                                             net.named_parameters() if p.grad is not None}))
+                finally:
+                    compile_glue.set_mode(keep)
+                    m.FUSED = "auto"
+            x0, g0 = res[0]
+            for x1, g1 in res[1:]:
+                assert torch.allclose(x0, x1, atol=1e-5), (kw, ckl, (x0 - x1).abs().max())
+                assert g0.keys() == g1.keys()
+                # per tensor: ||dg|| <= 1e-3 ||g|| + 1e-6 max ||g||. The roll and fused paths
+                # add in different float32 orders (~1e-4 relative here; bench_ncsr.py sees up to
+                # 3e-4 through the softmax on the GPU), and a gradient eight orders below the
+                # largest (a last layer's theta: ~1e-6 against ~3e2) is noise either way
+                top = max(float(g.norm()) for g in g0.values())
+                for n in g0:
+                    dg, gn = float((g0[n] - g1[n]).norm()), float(g0[n].norm())
+                    assert dg <= 1e-3 * gn + 1e-6 * top, (kw, ckl, n, dg, gn, top)
+            if kw.get("shared_guide_conv"):
+                assert all(L.guide_analysis is None for L in net.layers)
+                assert "guide_analysis.conv_real.weight" in g0, sorted(g0)[:5]
+            if kw.get("value_channels"):
+                assert "attn.Wv" in g0 and "attn.Wo" in g0
+
+
+def test_layer_cache_interface_is_the_net_loop():
+    """layer.forward (the adjacency in a cache dict) and the net's explicit-G loop agree."""
+    net = _small_net(K=5, dK=2)
+    y = crandn(1, 1, 8, 8, dtype=torch.complex64)
+    w = crandn(1, 1, 8, 8, dtype=torch.complex64)
+    with torch.no_grad():
+        _, (x_net, z_net) = net(y, guide=w)
+        from preprocessing.kspace import kspace_pre_process
+        from operators.identity import Identity
+        y_t, E, _ = kspace_pre_process(y, Identity(), net.pad_stride)
+        guides = net._prep_guides(w, y_t)
+        state, cache = None, {}
+        for layer in net.layers:
+            state, cache = layer(state, y_t, guides, net.attn, E=E, cache=cache, dK=net.dK)
+    assert torch.allclose(state[0], x_net, atol=1e-6) and torch.allclose(state[1], z_net,
+                                                                       atol=1e-6)
+
+
+def test_cuda_complex_kernels_match_the_reference():
+    """GPU only (skipped elsewhere): the triton _wapply_c / _wdot_c against the torch
+    reference, at the knee cell's real width (169 code channels: three channel tiles) on an
+    odd grid, forward and adjoint, and the gradients through the wrapper."""
+    from models import circulant_window as cw
+    if not (torch.cuda.is_available() and cw.HAVE_TRITON):
+        print("    (skipped: no CUDA / triton)")
+        return
+    dev = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(3)
+    for (B, C, H, W, win) in ((2, 169, 40, 27, 7), (1, 9, 33, 30, 11), (1, 64, 64, 46, 5)):
+        K = win * win
+        P = torch.softmax(torch.randn(B, K, H * W, generator=g), 1)
+        G = (P * torch.sgn(torch.randn(B, K, H * W, dtype=torch.complex64, generator=g))).to(dev)
+        x = torch.randn(B, H * W, C, dtype=torch.complex64, generator=g).to(dev)
+        d = torch.randn(B, H * W, C, dtype=torch.complex64, generator=g).to(dev)
+        for adj in (False, True):
+            ref = cw.complex_window_apply_ref(G, x, H, W, win, adj)
+            got = cw._launch_apply_c(G, x, H, W, win, adj)
+            err = float((got - ref).abs().max() / ref.abs().max())
+            assert err < 1e-5, (B, C, H, W, win, adj, err)
+        ref = cw.complex_window_dot_ref(x, d, H, W, win)
+        got = cw._launch_dot_c(x, d, H, W, win)
+        err = float((got - ref).abs().max() / ref.abs().max())
+        assert err < 1e-5, ("dot", B, C, H, W, win, err)
+        for adj in (False, True):
+            outs = []
+            for kernel in (True, False):
+                keep = cw.FORCE_REFERENCE
+                cw.FORCE_REFERENCE = not kernel
+                try:
+                    Gq, xq = G.clone().requires_grad_(), x.clone().requires_grad_()
+                    out = cw.complex_window_apply(Gq.conj(), xq, H, W, win, adj)
+                    (out.conj() * d).real.sum().backward()     # lazy-conj inputs and grads
+                    outs.append((out.detach(), Gq.grad, xq.grad))
+                finally:
+                    cw.FORCE_REFERENCE = keep
+            for a, b in zip(*outs):
+                e = float((a - b).abs().max() / b.abs().max())
+                assert e < 1e-5, ("grad", C, win, adj, e)
+
+
 def test_constant_gamma_fixed_point_minimises_the_ncsr_objective():
     """With Gamma held fixed (dK > K), tied operators and steps inside the primal-dual condition,
     the sweep is Condat-Vu on F(x) = 1/2||x - y||^2 + sum lam |K x - b|, K = (I - beta Gamma_zz) A,
@@ -269,8 +510,14 @@ def test_build_model_and_generator_cell():
     import make_guided_recon_configs as g
     spec = g.MODELS["ncsr_lpds"]["model"]
     net = build_model({"model": dict(spec, params=dict(spec["params"], K=2, M=8, Mh=4,
+                                                       value_channels=4,
                                                        spectral_init=False))})
     assert isinstance(net, NCSRLPDSNet) and net.guided and net.attn.separate_guide_w
+    # the cell's speed options (2026-12-01): a value bottleneck and one shared guide conv
+    assert spec["params"]["value_channels"] == 32 and spec["params"]["shared_guide_conv"]
+    assert net.attn.Mv == 4 and net.guide_analysis is not None
+    assert g.MODELS["ncsr_lpds"]["speed"]["training"] == dict(complex_conv="planar",
+                                                              guided_compile=True)
 
 
 def main():

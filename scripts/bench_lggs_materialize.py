@@ -207,6 +207,8 @@ def lggs_params(path):
     with open(path) as f:
         p = dict(json.load(f)["model"]["params"])
     p.update(preproc="image", attn_backend="triton")
+    # each arm sets this itself; configs written with LGGS_SPEED_PARAMS carry it already
+    p.pop("triton_materialize", None)
     return p
 
 

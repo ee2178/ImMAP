@@ -118,11 +118,30 @@ def _count_gram(E):
     return n
 
 
-def time_cell(name, cfg, batch, meas, device, warmup, iters, attn_backend=None):
+def apply_speed_settings(cfg):
+    """The process-wide switches train.py sets from a config's training block -- the complex
+    conv formulation, the planar state, the compiled glue -- so each cell is timed as it trains
+    (2026-12-01; before, every cell ran with the defaults). Absent keys mean the defaults, so a
+    cell never inherits the previous cell's settings. -> a short description."""
+    from models import compile_glue
+    from models.components import set_complex_mode
+    from models.mg_lpds import MGLPDSNet
+    tr = cfg.get("training", {})
+    set_complex_mode(tr.get("complex_conv") or "gauss")
+    MGLPDSNet.PLANAR_STATE = bool(tr.get("planar_state", False))
+    compile_glue.set_mode("inductor" if tr.get("guided_compile") else None)
+    on = [k for k in ("complex_conv", "planar_state", "guided_compile") if tr.get(k)]
+    return ", ".join(f"{k}={tr[k]}" for k in on) or "defaults"
+
+
+def time_cell(name, cfg, batch, meas, device, warmup, iters, attn_backend=None,
+              defaults=False):
     if attn_backend and cfg["model"]["type"] in ("LGGS", "BridgeLGGS", "JointLGGS"):
         cfg = json.loads(json.dumps(cfg))
         cfg["model"]["params"]["attn_backend"] = attn_backend
         cfg["model"]["params"].pop("triton_materialize", None)
+    speed = apply_speed_settings({} if defaults else cfg)
+    print(f"[{name}] speed settings: {speed}", flush=True)
     net = build_model(cfg).to(device).train()
     params = sum(p.numel() for p in net.parameters())
     opt = torch.optim.Adam(net.parameters(), lr=1e-4)
@@ -191,6 +210,9 @@ def main():
     ap.add_argument("--size", type=int, nargs=2, default=None, metavar=("H", "W"),
                     help="synthetic image size (default 640 368, fastMRI knee)")
     ap.add_argument("--coils", type=int, default=None, help="synthetic coil count (default 15)")
+    ap.add_argument("--defaults", action="store_true",
+                    help="time every cell WITHOUT its training speed settings (complex_conv, "
+                         "planar_state, guided_compile), as this script did before 2026-12-01")
     args = ap.parse_args()
     device = torch.device(args.device)
     global H, W, NC
@@ -226,7 +248,8 @@ def main():
         cfg = cfgs[name]
         try:
             sec, peak, params, n_gram = time_cell(name, cfg, batch, meas, device, args.warmup,
-                                                  args.iters, args.attn_backend)
+                                                  args.iters, args.attn_backend,
+                                                  defaults=args.defaults)
         except Exception as e:                                            # noqa: BLE001
             print(f"{name:<20}  FAILED: {type(e).__name__}: {str(e)[:120]}")
             if device.type == "cuda":
