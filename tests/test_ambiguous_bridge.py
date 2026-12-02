@@ -55,6 +55,48 @@ def test_standard_and_x0_dc_reproduce_the_bridge_sampler():
             (mode, float((out - ref).abs().max()))
 
 
+def _support(x):
+    """A hard support: a central box (0 outside), the shape the dump's sampler takes."""
+    s = torch.zeros_like(x.real)
+    H, W = s.shape[-2:]
+    s[..., H // 6: H - H // 6, W // 5: W - W // 5] = 1
+    return s
+
+
+def test_with_a_hard_support_standard_and_x0_dc_are_the_dump_sampler():
+    """A SUPPORT_MASK run: the dump masks every prediction (and, with support_state, the state);
+    ambiguous_sample must do the same to reproduce it."""
+    net, x0, x1, y, E, sn, guide, sched = _setup()
+    sup = _support(x1)
+    kw = dict(sigma_n=sn, guide=guide, nfe=NFE, support=sup)
+    for state in (False, True):
+        for dci, mode in ((0, "standard"), (7, "x0_dc")):
+            ref = _run(lambda: i2sb_recon_sample(net, y, E, sched, x1=x1, verbose=False,
+                                                 dc_iters=dci, dc_lam=2.0, support_state=state,
+                                                 **kw)[0])
+            out = _run(lambda: ambiguous_sample(net, y, E, sched, x1, mode=mode, lam_x0=2.0,
+                                                x0_iters=7, support_state=state, **kw)[0])
+            assert torch.allclose(out, ref, atol=1e-5, rtol=1e-4), \
+                (mode, state, float((out - ref).abs().max()))
+        # the support matters here: without it, it is another sampler
+        bare = _run(lambda: ambiguous_sample(net, y, E, sched, x1, mode="standard", sigma_n=sn,
+                                             guide=guide, nfe=NFE)[0]) * sup
+        assert not torch.allclose(bare, ref, atol=1e-4)
+
+
+def test_exact_with_a_hard_support_is_dc_of_the_standard_state():
+    net, x0, x1, y, E, sn, guide, sched = _setup()
+    sup = _support(x1)
+    kw = dict(sigma_n=sn, guide=guide, nfe=NFE, support=sup)
+    for state in (False, True):
+        _, _, u0 = _run(lambda: ambiguous_sample(net, y, E, sched, x1, mode="standard",
+                                                 support_state=state, **kw))
+        ex = _run(lambda: ambiguous_sample(net, y, E, sched, x1, mode="exact", delta2=0.5,
+                                           dc_iters=60, support_state=state, **kw)[0])
+        want = dc(u0, y, E, 0.5, 60) * sup
+        assert float((ex - want).abs().max() / want.abs().max()) < 1e-3, state
+
+
 def test_dc_inv_inverts_dc_and_fixes_consistent_images():
     _, x0, x1, y, E, *_ = _setup()
     yc = E.forward(x0)                                     # exactly consistent data
@@ -102,6 +144,8 @@ def test_state_dc_differs_and_pins_the_measured_data():
 
 if __name__ == "__main__":
     for fn in (test_standard_and_x0_dc_reproduce_the_bridge_sampler,
+               test_with_a_hard_support_standard_and_x0_dc_are_the_dump_sampler,
+               test_exact_with_a_hard_support_is_dc_of_the_standard_state,
                test_dc_inv_inverts_dc_and_fixes_consistent_images,
                test_exact_delta_bridge_feeds_the_net_the_standard_trajectory,
                test_state_dc_differs_and_pins_the_measured_data):
