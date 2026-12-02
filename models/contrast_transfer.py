@@ -25,6 +25,8 @@ Every arch is residual around the identity (f's last layer starts at zero), so a
 transfer IS the plain guide.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -125,6 +127,120 @@ class ContrastTransfer(nn.Module):
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
         return f"arch={self.arch}, mode={self.mode}, params={n}"
+
+
+# ---- measurement-calibrated transfer (2026-12-02) ----------------------------------------------
+# The nets above see the guide ALONE, so they can only learn the average PD -> PDFS map. How well
+# fat is suppressed varies per scan and per region (B0, coil shading), and the measurement holds
+# the target's own contrast at low resolution: the ACS block is fully sampled. So:
+#
+#     x_acs = E^H (c * y)          the target through the ACS band only (c: the centre columns)
+#     w_acs = E^H (c * E w)        the guide through the SAME band, so the two compare like for like
+#
+# and the transfer is calibrated per slice from (w_acs, x_acs), with the guide's full-resolution
+# structure carried by w (scripts/acs_transfer.py: the no-training baselines and the training).
+
+def acs_images(y, E, guide, lines):
+    """(x_acs, w_acs) on E's image grid: the measurement and the guide through the `lines`
+    centre phase-encode columns of k-space (the ACS, inside every mask). guide (B, 1, H, W)."""
+    from physics.online_smaps import center_mask
+    c = center_mask(y, int(lines))
+    return E.adjoint(y * c), E.adjoint(E.forward(guide) * c)
+
+
+def gauss_blur(x, sigma):
+    """Separable Gaussian blur (std `sigma` px, reflect-padded) of a real or complex (N, C, H, W)."""
+    if torch.is_complex(x):
+        return torch.complex(gauss_blur(x.real, sigma), gauss_blur(x.imag, sigma))
+    r = int(math.ceil(3 * float(sigma)))
+    t = torch.arange(-r, r + 1, device=x.device, dtype=x.dtype)
+    k = torch.exp(-0.5 * (t / float(sigma)) ** 2)
+    k = k / k.sum()
+    N, C, H, W = x.shape
+    z = x.reshape(N * C, 1, H, W)
+    z = F.conv2d(F.pad(z, (r, r, 0, 0), mode="reflect"), k.view(1, 1, 1, -1))
+    z = F.conv2d(F.pad(z, (0, 0, r, r), mode="reflect"), k.view(1, 1, -1, 1))
+    return z.reshape(N, C, H, W)
+
+
+def _ms(x):
+    """Per-sample mean |x|^2 over (C, H, W), shaped to broadcast."""
+    return x.abs().pow(2).mean(dim=(-3, -2, -1), keepdim=True)
+
+
+def local_gain(w_acs, x_acs, sigma, eps=0.01):
+    """The complex least-squares gain a(r) with x_acs ~ a w_acs over a Gaussian window (std sigma):
+    a = G(x_acs conj w_acs) / (G|w_acs|^2 + eps mean|w_acs|^2). x_syn = a w is the RATIO-IMAGE
+    transfer: the target's contrast (and smooth phase) at low resolution, the guide's detail."""
+    num = gauss_blur(x_acs * w_acs.conj(), sigma)
+    den = gauss_blur(w_acs.abs().pow(2), sigma) + float(eps) * _ms(w_acs)
+    return num / den
+
+
+def local_affine(w_acs, x_acs, sigma, eps=0.01):
+    """(a, b) of the guided filter: x_acs ~ a w_acs + b over a Gaussian window, complex,
+    a = cov(x, w) / (var(w) + eps mean|w|^2), b = mean(x) - a mean(w)."""
+    mw, mx = gauss_blur(w_acs, sigma), gauss_blur(x_acs, sigma)
+    cov = gauss_blur(x_acs * w_acs.conj(), sigma) - mx * mw.conj()
+    var = (gauss_blur(w_acs.abs().pow(2), sigma) - mw.abs().pow(2)).clamp_min(0)
+    a = cov / (var + float(eps) * _ms(w_acs))
+    return a, mx - a * mw
+
+
+def _ri(*xs):
+    return torch.cat([torch.cat([x.real, x.imag], 1) for x in xs], 1)
+
+
+class AcsContrastTransfer(nn.Module):
+    """x_syn = T(w, x_acs, w_acs): the guide w carried into the target's contrast, calibrated on
+    this slice's ACS.
+
+        a0        = local_gain(w_acs, x_acs, sigma, eps)       the ratio-image transfer (fixed)
+        (dA, dB)  = UNet at 1/`down` resolution on [w, w_acs, x_acs, a0 w]  (normalized)
+        x_aff     = (a0 + dA) w + dB                              a smooth LOCAL AFFINE map of w
+        x_syn     = x_aff + r(w, x_acs, x_aff)                    a small full-res residual
+
+    The affine part cannot invent structure -- every edge in x_aff is an edge of w, scaled; the
+    residual is there for what a smooth map cannot do (fat suppressed in one place, not another
+    within a window). Both last layers start at zero, so an untrained net IS the ratio-image
+    transfer. Scale: inputs are divided by the slice's rms (w_acs for the guide, x_acs for the
+    target), outputs multiplied back, so the net never sees absolute intensities."""
+
+    def __init__(self, width=32, levels=3, down=4, hr_width=32, hr_depth=4, sigma=8.0, eps=0.01):
+        super().__init__()
+        self.down, self.sigma, self.eps = int(down), float(sigma), float(eps)
+        self.low = _TinyUNet(8, 4, int(width), int(levels))
+        hr, c = [], 6
+        for _ in range(int(hr_depth) - 1):
+            hr += [nn.Conv2d(c, int(hr_width), 3, padding=1, padding_mode="reflect"), nn.ReLU()]
+            c = int(hr_width)
+        hr.append(nn.Conv2d(c, 2, 3, padding=1, padding_mode="reflect"))
+        self.high = nn.Sequential(*hr)
+        for head in (self.low.head, hr[-1]):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, guide, x_acs, w_acs, return_parts=False):
+        shape = guide.shape
+        w, xa, wa = (t.reshape(-1, 1, *shape[-2:]) for t in (guide, x_acs, w_acs))
+        H, W = w.shape[-2:]
+        rw, rx = _ms(wa).sqrt().clamp_min(1e-12), _ms(xa).sqrt().clamp_min(1e-12)
+        a0 = local_gain(wa, xa, self.sigma, self.eps)
+        x0 = a0 * w
+        f = _ri(w / rw, wa / rw, xa / rx, x0 / rx)
+        lo = self.low(F.avg_pool2d(f, self.down, ceil_mode=True)) if self.down > 1 else self.low(f)
+        lo = F.interpolate(lo, size=(H, W), mode="bilinear", align_corners=False)
+        dA = torch.complex(lo[:, 0:1], lo[:, 1:2]) * (rx / rw)
+        dB = torch.complex(lo[:, 2:3], lo[:, 3:4]) * rx
+        x_aff = (a0 + dA) * w + dB
+        r = self.high(_ri(w / rw, xa / rx, x_aff / rx))
+        out = x_aff + torch.complex(r[:, 0:1], r[:, 1:2]) * rx
+        out = out.reshape(shape)
+        return (out, x0.reshape(shape), x_aff.reshape(shape)) if return_parts else out
+
+    def extra_repr(self):
+        n = sum(p.numel() for p in self.parameters())
+        return f"down={self.down}, sigma={self.sigma}, eps={self.eps}, params={n}"
 
 
 def load_frozen_transfer(spec):

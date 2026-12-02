@@ -124,6 +124,10 @@ def build_model(cfg):
         # inside LGGS via guide_transfer (models/contrast_transfer.py)
         from .contrast_transfer import ContrastTransfer
         return ContrastTransfer(**params)
+    elif model_type == "AcsContrastTransfer":
+        # the guide's contrast calibrated on the measurement's ACS (scripts/acs_transfer.py)
+        from .contrast_transfer import AcsContrastTransfer
+        return AcsContrastTransfer(**params)
     elif model_type in ("BridgeLGGS", "SBLGGS"):
         # LGGS as an i2sb_recon bridge regressor (models/guided_lpds.py::BridgeLGGS)
         if params.get("guide_window", 1) <= 1 or params.get("Mh") is None:
