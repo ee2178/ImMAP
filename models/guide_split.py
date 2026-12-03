@@ -61,6 +61,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from models.base import batched_projection, project_conv, set_weight
 from models.components import Conv2d, ConvTranspose2d
@@ -215,20 +216,21 @@ class GuideSplitLayer(nn.Module):
 
     # -- forward ------------------------------------------------------------------------------
     def cold_start(self, y_t, g, sigma=None, h=None, cache=None):
-        x = y_t
-        s = self.Wh_g(self.A_g(g))
-        a_t, a_g = self.gate_t(self.A_t(x), s), self.gate_g(self.A_g(g), s)
+        x, Ag, Ax = y_t, self.A_g(g), self.A_t(y_t)
+        s = self.Wh_g(Ag)
+        a_t, a_g = self.gate_t(Ax, s), self.gate_g(Ag, s)
         he = self._h(h)
-        z_t, _ = self.prox_t(self.A_t(x) - self.K(self.W_t, a_t, s, he), sigma, None)
-        z_g, _ = self.prox_g(self.A_g(g) - self.K(self.W_g, a_g, s), sigma, None)
-        z_s, cache = self.prox_s(s, self.guide_latent(g), sigma, cache)
+        z_t, _ = self.prox_t(Ax - self.K(self.W_t, a_t, s, he), sigma, None)
+        z_g, _ = self.prox_g(Ag - self.K(self.W_g, a_g, s), sigma, None)
+        z_s, cache = self.prox_s(s, [s], sigma, cache)              # v = Wh_g A_g g = s here
         return (x, g, s, z_t, z_g, z_s), cache
 
     def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None):
         x, g, s, z_t, z_g, z_s = state
         he = self._h(h)
+        Ag = self.A_g(g)                             # guided: g = w, so this is A_g w throughout
         a_t = self.gate_t(self.A_t(x), s)            # the 1x1 attention, fixed for this sweep
-        a_g = self.gate_g(self.A_g(g), s)
+        a_g = self.gate_g(Ag, s)
         tau_x, th = self.tau_x(sigma, ref=x), self.theta(sigma, ref=x)
         x_new = x - tau_x * (gram(E_t, x) - y_t + self.B_t(z_t))
         if self.joint:
@@ -240,11 +242,15 @@ class GuideSplitLayer(nn.Module):
         s_new = s - self.tau_s(sigma, ref=s) * (z_s - self.Kh(self.Wh_t, a_t, z_t, he)
                                                 - self.Kh(self.Wh_g, a_g, z_g))
         x_bar = x_new + th * (x_new - x)
-        g_bar = g_new + th * (g_new - g) if self.joint else g
         s_bar = s_new + th * (s_new - s)
+        if self.joint:
+            Ag_bar = self.A_g(g_new + th * (g_new - g))
+            v = [self.Wh_g(Ag_bar)]
+        else:
+            Ag_bar, v = Ag, [self.Wh_g(Ag)]
         z_t, _ = self.prox_t(z_t + self.A_t(x_bar) - self.K(self.W_t, a_t, s_bar, he), sigma, None)
-        z_g, _ = self.prox_g(z_g + self.A_g(g_bar) - self.K(self.W_g, a_g, s_bar), sigma, None)
-        z_s, cache = self.prox_s(z_s + s_bar, self.guide_latent(g_bar), sigma, cache)
+        z_g, _ = self.prox_g(z_g + Ag_bar - self.K(self.W_g, a_g, s_bar), sigma, None)
+        z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
         return (x_new, g_new, s_new, z_t, z_g, z_s), cache
 
 
@@ -278,8 +284,9 @@ class GuideSplitNet(nn.Module):
                  k_Mh=32, k_heads=1, Mh=64, window=1, guide_window=15, joint_softmax=True,
                  sim_fun="pidistance", dK=5, nheads=1, rho0=1.0, init_strategy="semi_orthogonal",
                  attn_backend="gather", triton_materialize=False, qk_init="torch",
-                 preproc="kspace", spectral_init=True, acs_cal=None):
+                 preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False):
         super().__init__()
+        self.checkpoint_layers = bool(checkpoint_layers)
         if preproc not in ("kspace", "image"):
             raise ValueError(f"preproc must be 'kspace' or 'image', got {preproc!r}")
         self.K, self.joint, self.preproc, self.pad_stride = int(K), bool(joint), preproc, int(s)
@@ -371,12 +378,26 @@ class GuideSplitNet(nn.Module):
         cache = {}
         if state is None:
             state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache)
+        ck = self.checkpoint_layers and torch.is_grad_enabled()
         for layer in self.layers:
-            state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache)
+            if ck:
+                state, cache = self._checkpointed(layer, state, y_t, E_t, sigma, yg_t, E_g, h,
+                                                  cache)
+            else:
+                state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache)
         x_hat = post(state[0], params)
         if self.joint:
             return x_hat, state, post_g(state[1], params_g)
         return x_hat, state
+
+    @staticmethod
+    def _checkpointed(layer, state, y_t, E_t, sigma, y_g, E_g, h, cache):
+        """One layer under a non-reentrant checkpoint (recomputed in the backward). The latent
+        prox's cache (adjacencies and refresh counter) goes in as a COPY: the recompute starts
+        from the same cache as the forward did, so it builds or reuses the same adjacency."""
+        def f(*st):
+            return layer(st, y_t, E_t, sigma, y_g=y_g, E_g=E_g, h=h, cache=dict(cache))
+        return checkpoint(f, *state, use_reentrant=False)
 
     @torch.no_grad()
     def project(self):
@@ -388,4 +409,5 @@ class GuideSplitNet(nn.Module):
         n = sum(p.numel() for p in self.parameters())
         L = self.layers[0]
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
-                f"acs_cal={self.acs_cal is not None}, params={n}")
+                f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
+                f"params={n}")

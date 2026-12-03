@@ -105,6 +105,27 @@ def test_acs_calibrated_forward_backward():
     _check_grads(net, ["layers.0.cal_beta", "layers.0.W_t.conv_real.weight"])
 
 
+def test_checkpoint_layers_match():
+    """checkpoint_layers: the same output and gradients (the prox cache copied per layer, so
+    the recompute refreshes the adjacency exactly when the forward did; dK = 2 over K = 5)."""
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y = E.forward(x_gt)
+    res = []
+    for ck in (False, True):
+        torch.manual_seed(3)
+        net = GuideSplitNet(K=5, dK=2, checkpoint_layers=ck, **SMALL)
+        x_hat, _ = net(y, guide=w, E=E)
+        (x_hat - x_gt).abs().pow(2).mean().backward()
+        res.append((x_hat.detach(), {n: p.grad.clone() for n, p in net.named_parameters()
+                                     if p.grad is not None}))
+    (x0, g0), (x1, g1) = res
+    assert torch.allclose(x0, x1, atol=1e-6)
+    assert g0.keys() == g1.keys()
+    for n in g0:
+        assert torch.allclose(g0[n], g1[n], rtol=1e-4, atol=1e-7), n
+
+
 def test_joint_forward_backward():
     E_t, E_g = operator(seed=0), operator(seed=1)
     x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)

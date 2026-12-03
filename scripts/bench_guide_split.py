@@ -4,6 +4,7 @@ training setting of its config cell (scripts/make_guided_recon_configs.py).
 
     python scripts/bench_guide_split.py                       # lggs, guide_split, guide_split_cal
     python scripts/bench_guide_split.py --arms guide_split --Ks 10 20 30
+    python scripts/bench_guide_split.py --arms lggs guide_split+ckpt --Ks 30
 
 The operator is a synthetic SENSE one at knee size (15 coils, R 8 equispaced plus a 4% centre),
 the same for every arm, so the data term costs each net the same. An out-of-memory step is
@@ -26,9 +27,13 @@ from scripts import make_guided_recon_configs as gen         # noqa: E402
 
 
 def cell(name):
-    """(model block, training speed flags) of a config cell."""
-    spec = gen.MODELS[name]
+    """(model block, training speed flags) of a config cell; "<cell>+ckpt" checkpoints every
+    layer (GuideSplitNet / NCSRLPDSNet checkpoint_layers)."""
+    ckpt = name.endswith("+ckpt")
+    spec = gen.MODELS[name[:-len("+ckpt")] if ckpt else name]
     params = dict(spec["model"]["params"])
+    if ckpt:
+        params["checkpoint_layers"] = True
     speed = spec.get("speed") or {}
     params.update(speed.get("params") or {})
     if spec.get("acs_cal"):
