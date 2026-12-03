@@ -101,12 +101,14 @@ def main():
         crop = last.forward if trunc else (lambda t: t)
         embed = last.adjoint if trunc else (lambda t: t)
         w, xa_c, wa_c = crop(g), crop(xa), crop(wa)
+        om = got.get("om")                       # the loader's organ mask (the image grid)
+        om = om.to(w.device).reshape(w.shape) if om is not None else None
         x_p = {"zero": torch.zeros_like(w),
                "guide": w * scalar_gain(wa_c, xa_c),
                "ratio": w * local_gain(wa_c, xa_c, a.sigma, a.eps)}
         with torch.no_grad():
             for name, net in nets:
-                x_p[name] = net(w, xa_c, wa_c)
+                x_p[name] = net(w, xa_c, wa_c, mask=om)    # norm "mask" nets: in-anatomy stats
         out = {f"{q} (no DC)": x for q, x in x_p.items() if q != "zero"}
         for lam in a.lams:
             for q, x in x_p.items():
@@ -129,6 +131,7 @@ def main():
     try:
         for k, i in enumerate(idx[:a.n]):
             batch = next(iter(DataLoader(Subset(ds, [i]), batch_size=1)))
+            got["om"] = tr._unpack(batch)[3]            # for the hook: the adapter returns it after
             with torch.no_grad():
                 gt, zf, om = adapter(ncsr, batch, cfg, dev, default_sigma(cfg),
                                      torch.Generator(device=dev).manual_seed(seed + k), {})

@@ -4,6 +4,10 @@
 #   act_unet   --method regress --arch unet: one full-resolution UNet, width 32 x 4 levels (~1.9M)
 #   act_i2sb   --method i2sb: an I2SB bridge from the guide (one ACS-fitted complex gain) to PDFS,
 #              a small ADM UNet (~4.5M) on [x_t, x1, x_acs, w_acs]; tau by the gap rule
+# Since 2026-12-03 both train with --norm mask (the default): their scales come from the slice's
+# anatomy, the same for a training crop as for the full validation slice. The first act_i2sb
+# (whole-image scales per crop) trained down while its val PSNR went negative. The runs are named
+# act_unet_m / act_i2sb_m so --resume does not pick up the norm "image" act_unet / act_i2sb.
 # Each stops 15 min before the time limit with a resumable net.ckpt; continue with
 #     RESUME=1 sbatch --export=ALL bigpurple/acs_transfer_nets.sbatch
 # Step 0 (the baselines) is skipped: acs_transfer.sbatch printed it, and resuming skips it anyway.
@@ -36,9 +40,9 @@ echo "[acs-transfer-nets] ${LEFT} left: trainings stop at $(date -d @${DEADLINE}
 
 # --sigma / --eps: the ratio transfer step 0 picked (sigma 2, eps 0.01), so step 0 is not re-run
 COMMON=(--cache $CACHE --sigma 2 --eps 0.01 --skip-baselines --resume --deadline $DEADLINE)
-python "${SCRIPT}" $RUN "${COMMON[@]}" --name act_unet --method regress --arch unet \
+python "${SCRIPT}" $RUN "${COMMON[@]}" --name act_unet_m --method regress --arch unet \
     --width 32 --levels 4 > $LOGS/acs-transfer-nets_${SLURM_JOB_ID}_unet.out 2>&1 &
-python "${SCRIPT}" $RUN "${COMMON[@]}" --name act_i2sb --method i2sb --sb-start guide \
+python "${SCRIPT}" $RUN "${COMMON[@]}" --name act_i2sb_m --method i2sb --sb-start guide \
     > $LOGS/acs-transfer-nets_${SLURM_JOB_ID}_i2sb.out 2>&1 &
 wait
 tail -n 12 $LOGS/acs-transfer-nets_${SLURM_JOB_ID}_unet.out $LOGS/acs-transfer-nets_${SLURM_JOB_ID}_i2sb.out

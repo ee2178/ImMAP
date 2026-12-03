@@ -168,13 +168,52 @@ def _ms(x):
     return x.abs().pow(2).mean(dim=(-3, -2, -1), keepdim=True)
 
 
-def local_gain(w_acs, x_acs, sigma, eps=0.01):
+def slice_stats(x_acs, w_acs, mask=None):
+    """The per-slice scales the transfer nets normalize by, {"rx", "rw", "c"} each (N, 1, 1, 1):
+    rx = rms(x_acs), rw = rms(w_acs), c the complex least-squares gain of w_acs onto x_acs -- over
+    the `mask` pixels (the anatomy; 2026-12-03), else (mask None, or a sample's mask empty) over the
+    whole image. In-mask statistics do not depend on how much background is in view, so a training
+    crop can carry its FULL slice's numbers and normalize exactly as the full slice does at test."""
+    xa, wa = (t.reshape(-1, 1, *t.shape[-2:]) for t in (x_acs, w_acs))
+    dims = (-3, -2, -1)
+    if mask is None:
+        m = torch.ones_like(xa.real)
+    else:
+        m = mask.reshape(xa.shape).to(xa.real.dtype)
+        m = torch.where(m.sum(dims, keepdim=True) > 0, m, torch.ones_like(m))
+    n = m.sum(dims, keepdim=True)
+    ew = (wa.abs().pow(2) * m).sum(dims, keepdim=True)
+    return dict(rx=((xa.abs().pow(2) * m).sum(dims, keepdim=True) / n).sqrt().clamp_min(1e-12),
+                rw=(ew / n).sqrt().clamp_min(1e-12),
+                c=(xa * wa.conj() * m).sum(dims, keepdim=True) / ew.clamp_min(1e-30))
+
+
+STAT_KEYS = ("rx", "rw", "c")
+NORMS = ("image", "mask")
+
+
+def local_gain(w_acs, x_acs, sigma, eps=0.01, ref=None):
     """The complex least-squares gain a(r) with x_acs ~ a w_acs over a Gaussian window (std sigma):
-    a = G(x_acs conj w_acs) / (G|w_acs|^2 + eps mean|w_acs|^2). x_syn = a w is the RATIO-IMAGE
-    transfer: the target's contrast (and smooth phase) at low resolution, the guide's detail."""
+    a = G(x_acs conj w_acs) / (G|w_acs|^2 + eps ref), ref = mean|w_acs|^2 over the input unless
+    given (the nets pass rw^2 of slice_stats). x_syn = a w is the RATIO-IMAGE transfer: the
+    target's contrast (and smooth phase) at low resolution, the guide's detail."""
     num = gauss_blur(x_acs * w_acs.conj(), sigma)
-    den = gauss_blur(w_acs.abs().pow(2), sigma) + float(eps) * _ms(w_acs)
+    den = gauss_blur(w_acs.abs().pow(2), sigma) + float(eps) * (_ms(w_acs) if ref is None else ref)
     return num / den
+
+
+def _norm_stats(norm, x_acs, w_acs, stats=None, mask=None):
+    """The stats a transfer net normalizes by. norm "image" (nets before 2026-12-03): the input's
+    whole-image numbers, so a crop and its full slice differ. norm "mask": `stats` when given (a
+    training crop carries its full slice's), else the in-mask stats of the full slice `mask`."""
+    if norm == "image":
+        return slice_stats(x_acs, w_acs)
+    if stats is not None:
+        return {k: stats[k].reshape(-1, 1, 1, 1) for k in STAT_KEYS}
+    if mask is None:
+        raise ValueError("a norm='mask' transfer net needs the slice's anatomy mask (mask=) or its "
+                         "slice_stats (stats=)")
+    return slice_stats(x_acs, w_acs, mask)
 
 
 def local_affine(w_acs, x_acs, sigma, eps=0.01):
@@ -204,7 +243,8 @@ class AcsContrastTransfer(nn.Module):
     residual is there for what a smooth map cannot do (fat suppressed in one place, not another
     within a window). Both last layers start at zero, so an untrained net IS the ratio-image
     transfer. Scale: inputs are divided by the slice's rms (w_acs for the guide, x_acs for the
-    target), outputs multiplied back, so the net never sees absolute intensities.
+    target), outputs multiplied back, so the net never sees absolute intensities. `norm`: where
+    those rms come from (_norm_stats) -- "image" the input's whole image, "mask" the slice's anatomy.
 
     arch="unet" (2026-12-02) drops the affine structure: ONE full-resolution UNet (`width`,
     `levels`; 32 x 4 levels ~ 1.9M parameters) on the same normalized inputs predicts a residual
@@ -213,11 +253,13 @@ class AcsContrastTransfer(nn.Module):
     is the plain capacity test. `down`, `hr_width`, `hr_depth` are unused by it."""
 
     def __init__(self, width=32, levels=3, down=4, hr_width=32, hr_depth=4, sigma=8.0, eps=0.01,
-                 arch="affine"):
+                 arch="affine", norm="image"):
         super().__init__()
         if arch not in ("affine", "unet"):
             raise ValueError(f"arch must be 'affine' or 'unet', got {arch!r}")
-        self.arch = arch
+        if norm not in NORMS:
+            raise ValueError(f"norm must be in {NORMS}, got {norm!r}")
+        self.arch, self.norm = arch, norm
         self.down, self.sigma, self.eps = int(down), float(sigma), float(eps)
         if arch == "unet":
             self.net = _TinyUNet(8, 2, int(width), int(levels))
@@ -238,12 +280,13 @@ class AcsContrastTransfer(nn.Module):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
 
-    def forward(self, guide, x_acs, w_acs, return_parts=False):
+    def forward(self, guide, x_acs, w_acs, return_parts=False, stats=None, mask=None):
         shape = guide.shape
         w, xa, wa = (t.reshape(-1, 1, *shape[-2:]) for t in (guide, x_acs, w_acs))
         H, W = w.shape[-2:]
-        rw, rx = _ms(wa).sqrt().clamp_min(1e-12), _ms(xa).sqrt().clamp_min(1e-12)
-        a0 = local_gain(wa, xa, self.sigma, self.eps)
+        st = _norm_stats(self.norm, xa, wa, stats, mask)
+        rw, rx = st["rw"], st["rx"]
+        a0 = local_gain(wa, xa, self.sigma, self.eps, ref=rw.pow(2))
         x0 = a0 * w
         f = _ri(w / rw, wa / rw, xa / rx, x0 / rx)
         if self.arch == "unet":
@@ -263,25 +306,25 @@ class AcsContrastTransfer(nn.Module):
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
         return (f"arch={self.arch}, " + (f"down={self.down}, " if self.arch == "affine" else "")
-                + f"sigma={self.sigma}, eps={self.eps}, params={n}")
+                + f"sigma={self.sigma}, eps={self.eps}, norm={self.norm}, params={n}")
 
 
-def bridge_endpoints(guide, x_acs, w_acs, start="guide", sigma=2.0, eps=0.01):
+def bridge_endpoints(guide, x_acs, w_acs, start="guide", sigma=2.0, eps=0.01, stats=None):
     """(x1, cond, rx) of AcsBridgeTransfer, everything in units of the slice's target scale
-    rx = rms(x_acs) (test-time computable, so tau is slice-relative):
+    rx = rms(x_acs) (test-time computable, so tau is slice-relative). `stats`: slice_stats (rx, rw,
+    c); default the input's whole-image ones (norm "image"):
 
         start "guide"   x1 = c w / rx, c the complex least-squares gain of w_acs onto x_acs (one
                         number: the guide's global scale and phase put on the target's)
         start "ratio"   x1 = a0 w / rx, the ratio-image transfer (local_gain, sigma / eps)
         cond            planar [x1, x_acs / rx, w_acs / rms(w_acs)]  (6 real channels)
     """
-    rw, rx = _ms(w_acs).sqrt().clamp_min(1e-12), _ms(x_acs).sqrt().clamp_min(1e-12)
+    st = slice_stats(x_acs, w_acs) if stats is None else stats
+    rw, rx = st["rw"], st["rx"]
     if start == "guide":
-        c = ((x_acs * w_acs.conj()).sum(dim=(-3, -2, -1), keepdim=True)
-             / w_acs.abs().pow(2).sum(dim=(-3, -2, -1), keepdim=True).clamp_min(1e-30))
-        x1 = c * guide / rx
+        x1 = st["c"] * guide / rx
     elif start == "ratio":
-        x1 = local_gain(w_acs, x_acs, sigma, eps) * guide / rx
+        x1 = local_gain(w_acs, x_acs, sigma, eps, ref=rw.pow(2)) * guide / rx
     else:
         raise ValueError(f"start must be 'guide' or 'ratio', got {start!r}")
     return x1, _ri(x1, x_acs / rx, w_acs / rw), rx
@@ -299,15 +342,24 @@ class AcsBridgeTransfer(nn.Module):
     Inference: forward() runs the reverse bridge (`nfe` steps, ddpm posterior) `n_samples` times
     and returns their MEAN (one sample can hallucinate fine detail a downstream net would trust);
     in eval mode the noise is seeded (`sample_seed`), so every validation sees the same draws.
-    return_parts: (mean, x1, the first sample)."""
+    return_parts: (mean, x1, the first sample).
+
+    `norm` (2026-12-03): where rx, rw and the start's gain c come from (_norm_stats). "image" -- the
+    input's whole image -- made a 256 crop in training and a 640 x 368 slice at validation land on
+    different scales (act_i2sb: train loss down, val PSNR negative); "mask" uses the slice's
+    in-anatomy stats in both (training crops carry their full slice's)."""
 
     part_names = ("x_syn (mean of samples)", "bridge start x1", "one sample")
 
     def __init__(self, start="guide", tau=0.19, nfe=20, n_samples=1, sigma=2.0, eps=0.01,
                  model_channels=32, num_res_blocks=2, channel_mult=(1, 2, 2, 4),
-                 attention_resolutions=(), image_size=256, n_points=1000, sample_seed=0):
+                 attention_resolutions=(), image_size=256, n_points=1000, sample_seed=0,
+                 norm="image"):
         super().__init__()
         from models.sb_unet import SBUnet
+        if norm not in NORMS:
+            raise ValueError(f"norm must be in {NORMS}, got {norm!r}")
+        self.norm = norm
         self.start, self.tau, self.nfe = start, float(tau), int(nfe)
         self.n_samples, self.sigma, self.eps = int(n_samples), float(sigma), float(eps)
         self.n_points, self.sample_seed = int(n_points), int(sample_seed)
@@ -331,11 +383,12 @@ class AcsBridgeTransfer(nn.Module):
         out, _ = self.unet(torch.cat([_ri(x_t), cond], 1), step=step)
         return torch.complex(out[:, 0:1], out[:, 1:2])
 
-    def training_loss(self, gt, guide, x_acs, w_acs, margin=0):
+    def training_loss(self, gt, guide, x_acs, w_acs, margin=0, stats=None, mask=None):
         """One I2SB step: x_t on the bridge between the target and x1 at a random step, the x0
         prediction's MSE relative to the target's energy (both inside a `margin` border)."""
         from sb.base import forward_sample, n_steps
-        x1, cond, rx = bridge_endpoints(guide, x_acs, w_acs, self.start, self.sigma, self.eps)
+        st = _norm_stats(self.norm, x_acs, w_acs, stats, mask)
+        x1, cond, rx = bridge_endpoints(guide, x_acs, w_acs, self.start, self.sigma, self.eps, st)
         x0 = gt / rx
         sch = self.sched(x0.device)
         step = torch.randint(0, n_steps(sch), (x0.shape[0],), device=x0.device)
@@ -345,11 +398,12 @@ class AcsBridgeTransfer(nn.Module):
         return (pred - x0)[sl].abs().pow(2).mean() / x0[sl].abs().pow(2).mean().clamp_min(1e-30)
 
     @torch.no_grad()
-    def forward(self, guide, x_acs, w_acs, return_parts=False):
+    def forward(self, guide, x_acs, w_acs, return_parts=False, stats=None, mask=None):
         from sb.base import reverse_sample
         shape = guide.shape
         g, xa, wa = (t.reshape(-1, 1, *shape[-2:]) for t in (guide, x_acs, w_acs))
-        x1, cond, rx = bridge_endpoints(g, xa, wa, self.start, self.sigma, self.eps)
+        st = _norm_stats(self.norm, xa, wa, stats, mask)
+        x1, cond, rx = bridge_endpoints(g, xa, wa, self.start, self.sigma, self.eps, st)
         sch = self.sched(x1.device)
 
         def fn(x_t, step):
@@ -371,7 +425,7 @@ class AcsBridgeTransfer(nn.Module):
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
         return (f"start={self.start}, tau={self.tau:g}, nfe={self.nfe}, n_samples={self.n_samples}"
-                f", params={n}")
+                f", norm={self.norm}, params={n}")
 
 
 def build_transfer(params):

@@ -31,6 +31,10 @@ Step 1 (--method i2sb): AcsBridgeTransfer, an I2SB bridge from the guide (--sb-s
     ACS-fitted complex gain; ratio: the ratio transfer) to the target, a small ADM UNet on
     [x_t, x1, x_acs, w_acs]; tau by the gap rule unless --tau; validated on the mean of
     --sb-samples reverse runs of --sb-nfe steps (seeded, the same draws every validation).
+--norm mask (the default, 2026-12-03): every net's scales -- rms(x_acs), rms(w_acs), the bridge
+    start's gain -- are computed inside the slice's anatomy, and a training crop carries its FULL
+    slice's (add_stats / crop_batch), so crops and validation slices are scaled alike. --norm
+    image is the old per-input whole-image scaling (act_base, act_code, act_unet, act_i2sb).
 
     python scripts/acs_transfer.py trained_nets/guided_recon/knee/s4_noise-vlow_supp/ncsr_lpds_R8_g1 \
         --name act_base --cache /gpfs/scratch/.../acs_transfer_cache.pt
@@ -50,9 +54,9 @@ import torch.nn.functional as F
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [REPO, os.path.join(REPO, "scripts")]
 
-from models.contrast_transfer import (AcsContrastTransfer, acs_images, bridge_endpoints,  # noqa: E402,F401
-                                      build_transfer, local_affine,
-                                      local_gain)
+from models.contrast_transfer import (STAT_KEYS, AcsContrastTransfer, acs_images,  # noqa: E402,F401
+                                      bridge_endpoints, build_transfer, local_affine,
+                                      local_gain, slice_stats)
 
 KEYS = ("gt", "w", "xa", "wa", "zf", "om")
 
@@ -198,11 +202,22 @@ def anatomy_coords(data):
     return [torch.nonzero(s["om"][0, 0].cpu()) for s in data]
 
 
+def add_stats(data):
+    """Each slice's in-anatomy slice_stats (rx, rw, c), from the FULL slice and its organ mask,
+    stored on it: crop_batch hands them to every crop, so a norm="mask" net scales a crop exactly
+    as it scales the whole slice at validation."""
+    for s in data:
+        s.update(slice_stats(s["xa"], s["wa"], s["om"]))
+    return data
+
+
 def crop_batch(data, B, size, gen, dev, coords=None):
     """B size x size crops (even offsets), centred on a random anatomy pixel 80% of the time.
     `coords`: anatomy_coords(data); the crops are cut wherever `data` lives (the GPU, after
-    to_device) -- the same draws from `gen` as without it."""
+    to_device) -- the same draws from `gen` as without it. The slices' STAT_KEYS (add_stats), when
+    they have them, come along uncropped."""
     out = {k: [] for k in ("gt", "w", "xa", "wa")}
+    st = {k: [] for k in STAT_KEYS if k in data[0]}
     for _ in range(B):
         i = gen.randrange(len(data))
         s = data[i]
@@ -217,7 +232,15 @@ def crop_batch(data, B, size, gen, dev, coords=None):
         x0 = 2 * (min(max(cx - size // 2, 0), max(W - size, 0)) // 2)
         for k in out:
             out[k].append(s[k][..., y0:y0 + size, x0:x0 + size])
+        for k in st:
+            st[k].append(s[k])
+    out.update(st)
     return {k: torch.cat(v).to(dev) for k, v in out.items()}
+
+
+def crop_stats(b):
+    """crop_batch's per-crop stats, or None (slices without add_stats)."""
+    return {k: b[k] for k in STAT_KEYS} if all(k in b for k in STAT_KEYS) else None
 
 
 def to_device(data, dev):
@@ -286,10 +309,11 @@ def train(model, train_data, val_data, codes, dev, a, out_dir, resume=None, dead
         for g in opt.param_groups:
             g["lr"] = lr
         b = crop_batch(train_data, a.batch, a.crop, gen, dev, coords)
+        st = crop_stats(b)
         if hasattr(model, "training_loss"):
-            loss = model.training_loss(b["gt"], b["w"], b["xa"], b["wa"], m)
+            loss = model.training_loss(b["gt"], b["w"], b["xa"], b["wa"], m, stats=st)
         else:
-            out = model(b["w"], b["xa"], b["wa"])
+            out = model(b["w"], b["xa"], b["wa"], stats=st)
             e = (out - b["gt"])[..., m:-m, m:-m]
             loss = e.abs().mean() / b["gt"][..., m:-m, m:-m].abs().mean()
         if a.code_loss and not hasattr(model, "training_loss"):
@@ -311,8 +335,8 @@ def train(model, train_data, val_data, codes, dev, a, out_dir, resume=None, dead
             tlog = time.time()
         if (t + 1) % a.val_every == 0 or t + 1 == a.steps:
             model.eval()
-            r = score(lambda s: model(s["w"].to(dev), s["xa"].to(dev), s["wa"].to(dev)),
-                      val_data, codes, dev)
+            r = score(lambda s: model(s["w"].to(dev), s["xa"].to(dev), s["wa"].to(dev),
+                                      mask=s["om"].to(dev)), val_data, codes, dev)
             model.train()
             hist.append(dict(step=t + 1, loss=float(run) / max(n_run, 1), **r))
             flag = ""
@@ -338,10 +362,10 @@ def model_params(a):
                     n_samples=a.sb_samples or 1, sigma=a.sigma, eps=a.eps,
                     model_channels=a.sb_width,
                     channel_mult=[int(c) for c in str(a.sb_mult).split(",")],
-                    num_res_blocks=a.sb_res_blocks, image_size=a.crop)
+                    num_res_blocks=a.sb_res_blocks, image_size=a.crop, norm=a.norm)
     return dict(arch=getattr(a, "arch", "affine"), width=a.width, levels=a.levels, down=a.down,
                 hr_width=a.hr_width,
-                hr_depth=a.hr_depth, sigma=a.sigma, eps=a.eps)
+                hr_depth=a.hr_depth, sigma=a.sigma, eps=a.eps, norm=a.norm)
 
 
 def panel(val_data, fns, path, n=3):
@@ -411,6 +435,11 @@ def main():
     p.add_argument("--sb-width", type=int, default=32, help="i2sb: ADM model_channels")
     p.add_argument("--sb-mult", default="1,2,2,4", help="i2sb: ADM channel_mult")
     p.add_argument("--sb-res-blocks", type=int, default=2, help="i2sb: ADM num_res_blocks")
+    p.add_argument("--norm", choices=("mask", "image"), default="mask",
+                   help="what the net's scales (rms of x_acs / w_acs, the start's gain) are "
+                        "computed over: the slice's anatomy (mask; a crop uses its full slice's) "
+                        "or the input's whole image (image: the nets before 2026-12-03, whose "
+                        "crops and full slices disagree). A resumed / evaluated net keeps its own")
     p.add_argument("--sigma", type=float, default=None, help="default: the best ratio's")
     p.add_argument("--eps", type=float, default=None, help="default: the best ratio's")
     # training
@@ -488,9 +517,12 @@ def main():
     if own is not None:                           # the trained net's own architecture
         params = dict(own["params"])
         a.sigma, a.eps = params.get("sigma"), params.get("eps")
+        a.norm = params.get("norm", "image")
         if params.get("method") == "i2sb" and a.eval_only:
             params.update({k: v for k, v in (("n_samples", a.sb_samples), ("nfe", a.sb_nfe))
                            if v is not None})
+    if a.norm == "mask":                          # where the slices live (after to_device)
+        add_stats(train_data), add_stats(val_data)
 
     codes = []
     for li in a.layers:
@@ -535,9 +567,11 @@ def main():
             if a.tau is None:                     # the gap rule, in the bridge's own units
                 se = s2 = 0.0
                 for s in train_data[:a.n_select]:
-                    x1, _, rx = bridge_endpoints(s["w"].to(dev), s["xa"].to(dev),
-                                                 s["wa"].to(dev), a.sb_start, a.sigma, a.eps)
                     om = s["om"].to(dev)
+                    xa, wa = s["xa"].to(dev), s["wa"].to(dev)
+                    x1, _, rx = bridge_endpoints(s["w"].to(dev), xa, wa, a.sb_start, a.sigma,
+                                                 a.eps, slice_stats(xa, wa, om if a.norm == "mask"
+                                                                    else None))
                     se += float(((s["gt"].to(dev) / rx - x1).abs().pow(2) * om).sum())
                     s2 += float(om.sum())
                 a.tau = float(f"{1.28 * (se / max(s2, 1.0)) ** 0.5 / 2:.4g}")
@@ -569,7 +603,7 @@ def main():
             with torch.no_grad():
                 parts.clear()
                 parts[k] = model(s["w"].to(dev), s["xa"].to(dev), s["wa"].to(dev),
-                                 return_parts=True)
+                                 return_parts=True, mask=s["om"].to(dev))
         return parts[k][i]
     print(f"\n#### step 1, best val (step {ck['step']}), on {len(val_data)} val slices")
     print(header(codes))

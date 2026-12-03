@@ -104,7 +104,7 @@ def main():
         with torch.no_grad():
             imgs = {"guide": w, "x_acs": s["xa"], "zero-filled": s["zf"]}
             for j, (name, net) in enumerate(nets):
-                out, _, extra = net(w, s["xa"], s["wa"], return_parts=True)
+                out, _, extra = net(w, s["xa"], s["wa"], return_parts=True, mask=s["om"])
                 if net.part_names[2]:
                     imgs[f"{name} {SHORT.get(net.part_names[2], net.part_names[2])}"] = extra
                 imgs[name] = out
