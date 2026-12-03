@@ -32,7 +32,8 @@
             "attn_backend": "triton",
             "triton_materialize": true,
             "qk_init": "torch",
-            "preproc": "kspace"
+            "preproc": "kspace",
+            "gate_dK": 5
         }
     },
     "paths": {

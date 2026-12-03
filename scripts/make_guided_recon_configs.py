@@ -459,7 +459,10 @@ GUIDE_SPLIT_PARAMS = dict(K=30, M=169, Ms=169, P=7, s=2, lam_t0=1e-3, lam_g0=1e-
                           k_Mh=32, k_heads=1, Mh=64, window=1, guide_window=15,
                           joint_softmax=True, sim_fun="pidistance", dK=5, nheads=1,
                           init_strategy="semi_orthogonal", attn_backend="triton",
-                          triton_materialize=True, qk_init="torch", preproc="kspace")
+                          triton_materialize=True, qk_init="torch", preproc="kspace",
+                          # the gates rebuilt every dK layers, one set of gate weights for the
+                          # net (LGGS's adjacency schedule): 1.48x -> 1.22x LGGS per step (ms32)
+                          gate_dK=5)
 GUIDE_SPLIT_CAL = dict(sigma=2.0, eps=0.01)
 MODELS["guide_split"] = dict(task="recon", guided=True, grid_base="mggrouplpds", pad_multiple=2,
                              model=dict(type="GuideSplit", params=GUIDE_SPLIT_PARAMS),

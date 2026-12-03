@@ -33,6 +33,7 @@
             "triton_materialize": true,
             "qk_init": "torch",
             "preproc": "kspace",
+            "gate_dK": 5,
             "acs_cal": {
                 "sigma": 2.0,
                 "eps": 0.01,
