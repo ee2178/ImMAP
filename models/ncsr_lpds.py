@@ -775,6 +775,33 @@ class NCSRLPDSLayer(nn.Module):
 
 
 # ---------------------------------------------------------------------------------------------
+def _load_acs_transfer(spec):
+    """NCSRLPDSNet(acs_guide=spec)'s frozen transfer: build_transfer(params) with the checkpoint's
+    params and weights when spec["ckpt"] exists, else spec["params"] (untrained weights, to be
+    filled by this net's own state dict). A norm="mask" net is refused: its scales need the
+    anatomy mask, which the reconstruction net does not have at test time."""
+    import os
+    from models.contrast_transfer import build_transfer
+    ck = spec.get("ckpt")
+    sd = None
+    if ck and os.path.exists(ck):
+        c = torch.load(ck, map_location="cpu", weights_only=False)
+        params, sd = dict(c["params"]), c["model_state_dict"]
+    elif spec.get("params"):
+        params = dict(spec["params"])
+    else:
+        raise FileNotFoundError(f"acs_guide: no checkpoint at {ck!r} and no 'params'")
+    if params.get("norm", "image") != "image":
+        raise ValueError(f"acs_guide: the transfer's norm is {params.get('norm')!r}; only "
+                         f"norm='image' nets run inside a recon net (no anatomy mask there)")
+    net = build_transfer(params)
+    if sd is not None:
+        net.load_state_dict(sd)
+    for q in net.parameters():
+        q.requires_grad_(False)
+    return net.eval()
+
+
 class NCSRLPDSNet(nn.Module):
     """K untied NCSR-LPDS sweeps, guided by one or more fully-sampled guide images.
 
@@ -804,6 +831,19 @@ class NCSRLPDSNet(nn.Module):
     per forward, and its prediction p_g = W_o sum Gamma_zw W_v v once per attention refresh
     (every dK layers); each layer scales p_g by its own beta. The attention's guide keys come
     from the same v. False = a conv per layer (the original net).
+
+    acs_guide (2026-12-03): a FROZEN ACS-calibrated contrast transfer (models/contrast_transfer.py
+    AcsContrastTransfer / AcsBridgeTransfer, trained by scripts/acs_transfer.py) whose output is
+    APPENDED to the guides: [PD guide, T(PD guide)]. T sees the guide and, from this forward's own
+    y and E, x_acs = E^H(c y) and w_acs = E^H(c E w) (c: the `acs_lines` centre columns) --
+    exactly what acs_transfer.py trained it on -- on the native grid (E's Truncate), and its
+    output is embedded back onto E's grid. The joint softmax then weighs the image's own window,
+    the PD guide and the transferred guide per location, so the net never has to trust the
+    transfer. A dict {"ckpt": path, "params": {...}, "acs_lines": int | None,
+    "center_frac": float | None}: the params come from the checkpoint when it exists, else from
+    "params" (the weights then come with this net's state dict). Both guides share A_g and
+    W_phi^g (shared_guide_conv / separate_guide_w are per net, not per guide). None: the net as
+    before.
     """
 
     guided = True
@@ -813,7 +853,8 @@ class NCSRLPDSNet(nn.Module):
                  include_center=False, lam0=1e-3, tau0=0.5, theta0=0.0, beta0=0.5, rho0=1.0,
                  degrees=0, prox_degrees=None, dK=5, preproc="kspace", spectral_init=True,
                  checkpoint=True, guided=True, separate_guide_w=False,
-                 checkpoint_layers=False, value_channels=None, shared_guide_conv=False):
+                 checkpoint_layers=False, value_channels=None, shared_guide_conv=False,
+                 acs_guide=None):
         super().__init__()
         if C != 1:
             raise ValueError("NCSRLPDSNet: C = 1 (a coil-combined complex image) only")
@@ -843,6 +884,33 @@ class NCSRLPDSNet(nn.Module):
             with torch.no_grad():
                 set_weight(self.guide_analysis, proto.analysis.weight.clone())
         self.layers = nn.ModuleList([proto] + [copy.deepcopy(proto) for _ in range(self.K - 1)])
+        self.acs_transfer, self.acs_guide = None, None
+        if acs_guide is not None:
+            self.acs_guide = dict(acs_guide)
+            self.acs_transfer = _load_acs_transfer(self.acs_guide)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.acs_transfer is not None:
+            self.acs_transfer.eval()                      # frozen: always in eval mode
+        return self
+
+    @torch.no_grad()
+    def _acs_transferred(self, y, E, guide):
+        """T(w) on E's image grid, from the first guide and this measurement's ACS."""
+        from models.contrast_transfer import acs_images
+        from operators.truncate import Truncate
+        from physics.mask import resolve_acs_lines
+        w = as_guide_list(guide)[0]
+        lines = resolve_acs_lines(y.shape[-1], self.acs_guide.get("acs_lines"),
+                                  self.acs_guide.get("center_frac"))
+        xa, wa = acs_images(y, E, w, lines)
+        last = E.ops[-1] if hasattr(E, "ops") else None
+        if isinstance(last, Truncate):
+            crop, embed = last.forward, last.adjoint
+        else:
+            crop = embed = (lambda t: t)                  # noqa: E731
+        return embed(self.acs_transfer(crop(w), crop(xa), crop(wa)))
 
     def _prep_guides(self, guide, ref):
         """Each guide mean-subtracted on its own and padded onto y~'s grid (as LGGSNet)."""
@@ -862,6 +930,9 @@ class NCSRLPDSNet(nn.Module):
     def forward(self, y, guide=None, E=None, sigma=None, state=None):
         if E is None:
             E = Identity()
+        if self.guided and self.acs_transfer is not None and guide is not None:
+            # before kspace_pre_process replaces E: the transfer sees the measurement's own grid
+            guide = as_guide_list(guide) + [self._acs_transferred(y, E, guide)]
         if self.preproc == "kspace":
             y_tilde, E, params = kspace_pre_process(y, E, self.pad_stride)
             post = kspace_post_process

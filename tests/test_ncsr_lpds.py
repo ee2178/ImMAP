@@ -18,6 +18,7 @@ import torch                              # noqa: E402
 from models.ncsr_lpds import (NCSRLPDSLayer, NCSRLPDSNet, NCSRAttention,  # noqa: E402
                               joint_adjacency, window_apply, window_offsets)
 from operators import FFT2D, Mask, Sense  # noqa: E402
+from operators.identity import Identity  # noqa: E402
 
 torch.manual_seed(0)
 CD = torch.complex128
@@ -518,6 +519,114 @@ def test_build_model_and_generator_cell():
     assert net.attn.Mv == 4 and net.guide_analysis is not None
     assert g.MODELS["ncsr_lpds"]["speed"]["training"] == dict(complex_conv="planar",
                                                               guided_compile=True)
+
+
+# ---- the ACS-calibrated second guide (acs_guide, 2026-12-03) -------------------------------
+ACS_T = dict(arch="affine", width=4, levels=2, down=2, hr_width=4, hr_depth=2, sigma=1.0,
+             eps=0.01)
+
+
+def _acs_spec(tmp=None, **kw):
+    """An acs_guide spec; with `tmp`, a checkpoint holding a transfer with non-zero heads."""
+    from models.contrast_transfer import build_transfer
+    spec = dict(params=dict(ACS_T, **kw), acs_lines=4, center_frac=None, ckpt=None)
+    if tmp is not None:
+        torch.manual_seed(5)
+        t = build_transfer(spec["params"])
+        for q in t.parameters():
+            torch.nn.init.normal_(q, std=0.1)
+        spec["ckpt"] = os.path.join(tmp, "act.ckpt")
+        torch.save(dict(params=spec["params"], model_state_dict=t.state_dict()), spec["ckpt"])
+    return spec
+
+
+def test_acs_guide_appends_the_transferred_guide_exactly():
+    """net(y, w) with acs_guide == the plain net with the same weights on [w, T(w)]; the transfer
+    is frozen (no gradient, eval mode through net.train()), gradients reach the rest."""
+    with tempfile.TemporaryDirectory() as d:
+        spec = _acs_spec(d)
+        net = _small_net(shared_guide_conv=True, value_channels=4, separate_guide_w=True,
+                         acs_guide=spec)
+        plain = _small_net(shared_guide_conv=True, value_channels=4, separate_guide_w=True)
+    plain.load_state_dict({k: v for k, v in net.state_dict().items()
+                           if not k.startswith("acs_transfer.")})
+    y = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    w = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    net.train()
+    assert not net.acs_transfer.training
+    tw = net._acs_transferred(y, Identity(), w)
+    assert tw.shape == w.shape and tw.abs().max() > 0
+    x, _ = net(y, guide=w)
+    x_ref, _ = plain(y, guide=[w, tw])
+    assert torch.allclose(x, x_ref, atol=1e-6), (x - x_ref).abs().max()
+    x1, _ = plain(y, guide=w)
+    assert (x - x1).abs().max() > 1e-5                    # the second guide matters
+    x.abs().pow(2).sum().backward()
+    assert all(q.grad is None for q in net.acs_transfer.parameters())
+    assert net.attn.Wphi_g.conv_imag.weight.grad.abs().sum() > 0
+
+
+def test_acs_guide_state_dict_round_trip_without_the_checkpoint():
+    with tempfile.TemporaryDirectory() as d:
+        spec = _acs_spec(d)
+        net = _small_net(acs_guide=spec)
+    spec2 = dict(spec, ckpt=os.path.join("no", "such", "file.ckpt"))   # params only
+    net2 = _small_net(acs_guide=spec2)
+    net2.load_state_dict(net.state_dict())
+    y = crandn(1, 1, 10, 10, dtype=torch.complex64)
+    w = crandn(1, 1, 10, 10, dtype=torch.complex64)
+    assert torch.equal(net(y, guide=w)[0], net2(y, guide=w)[0])
+    try:
+        _small_net(acs_guide=_acs_spec(norm="mask"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a norm='mask' transfer was accepted")
+
+
+def test_two_guide_fast_path_is_the_eager_sweep():
+    """The cell's options (value bottleneck + shared guide conv + untied guide keys) with TWO
+    guides: the fused path, eager and compiled, gives the roll path's output."""
+    import models.ncsr_lpds as m
+    from models import compile_glue
+    y = crandn(2, 1, 10, 10, dtype=torch.complex64)
+    gs = [crandn(2, 1, 10, 10, dtype=torch.complex64) for _ in range(2)]
+    res = []
+    for fused, mode in ((False, None), (True, None), (True, "aot_eager")):
+        keep = compile_glue.set_mode(mode)
+        m.FUSED = fused
+        try:
+            net = _small_net(K=4, dK=2, value_channels=4, shared_guide_conv=True,
+                             separate_guide_w=True)
+            x, _ = net(y, guide=gs)
+            x.abs().pow(2).sum().backward()
+            res.append((x.detach(), net.guide_analysis.conv_real.weight.grad.clone()))
+        finally:
+            compile_glue.set_mode(keep)
+            m.FUSED = "auto"
+    for x1, g1 in res[1:]:
+        assert torch.allclose(res[0][0], x1, atol=1e-5), (res[0][0] - x1).abs().max()
+        assert (res[0][1] - g1).norm() <= 1e-3 * res[0][1].norm()
+
+
+def test_acs_guide_trains_end_to_end_on_paired_knee():
+    """train_recon with a real SENSE operator: the net appends T(w) from y's ACS and trains."""
+    import physics.online_smaps as osm
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        csv, _ = tg.make_data(root)
+        spec = _acs_spec(d)
+        real = osm.online_smaps
+        osm.online_smaps = lambda y, mask, **kw: torch.full_like(y, tg.C ** -0.5)
+        try:
+            net = _small_net(K=3, M=8, acs_guide=spec)
+            seen = []
+            orig = net._acs_transferred
+            net._acs_transferred = lambda y, E, g: seen.append(tuple(g.shape)) or orig(y, E, g)
+            wb = tg.run_recon(net, csv, root, d, online_smaps="espirit")
+        finally:
+            osm.online_smaps = real
+        assert seen, "the transfer never ran"
+        assert torch.isfinite(torch.as_tensor(wb.last("val/psnr")))
 
 
 def main():

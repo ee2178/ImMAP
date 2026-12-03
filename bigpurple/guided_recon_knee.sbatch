@@ -7,6 +7,9 @@
 #
 #     0 ncsr_lpds_R8_g1   NCSR-LPDS: Mv 32 value bottleneck, shared guide conv, compiled glue
 #                         (~0.59 s / step on an A100, ~19 GB: ~2.5 days for 300k steps)
+#   ncsr_lpds_act_R8_g1   the same + a SECOND guide, the PD guide carried into PDFS by the FROZEN
+#                         ACS-calibrated transfer act_base (scripts/acs_transfer.py; it must sit
+#                         in the run tag's dir): MODELS=ncsr_lpds_act sbatch --export=ALL ...
 #
 # Compare against trained_nets/guided_recon/knee/s4_noise-vlow_supp/lggs_guide_w_qkrandn_R8_g1
 # (port it from torch: scripts/port_runs.py) -- both untied guide keys, both SUPPORT_MASK=1.

@@ -429,6 +429,21 @@ MODELS = {
                       speed=dict(training=NCSR_SPEED_TRAINING)),
 }
 
+# NCSR-LPDS WITH AN ACS-CALIBRATED SECOND GUIDE (2026-12-03): the ncsr_lpds cell, plus the PD guide
+# carried into the PDFS contrast by a FROZEN transfer net (models/contrast_transfer.py,
+# scripts/acs_transfer.py) that sees the guide and this measurement's own ACS (x_acs, w_acs).
+# Its output is APPENDED as a second guide (models/ncsr_lpds.py acs_guide): the joint softmax
+# weighs self, PD and transferred windows per location, so the net never has to trust the
+# transfer. The transfer's run dir sits next to the NCSR run (same run tag); ACS_TRANSFER_NETS
+# pins its build params (the model reads the checkpoint's own when the file exists).
+ACS_TRANSFER_NETS = {
+    # act_base: the 0.5M local-affine net, ratio start sigma 2 / eps 0.01, whole-image scales
+    # (norm "image"); val NRMSE 0.241 in the anatomy, code R2 .960/.919/.940 (layers 0/15/29)
+    "act_base": dict(arch="affine", width=32, levels=3, down=4, hr_width=32, hr_depth=4,
+                     sigma=2.0, eps=0.01),
+}
+MODELS["ncsr_lpds_act"] = dict(MODELS["ncsr_lpds"], acs_transfer="act_base")
+
 # Depth sweep for TGVN under the reduced budget: width held at E2E-VarNet's (chans 18,
 # sens_chans 8 -- the grid's varnet cell), cascades cut. Per forward at knee R8 with a
 # fully-sampled guide, one cascade costs ~64 GFLOP (two 18-chan U-Nets + the CG trust projector),
@@ -898,6 +913,14 @@ def make_config(r, model, g, grid):
             "params": dict(MODELS[ct]["model"]["params"]),
             "ckpt": f"trained_nets/guided_recon/{ANATOMY}/{run_tag()}/{cell_name(r, ct, g)}/"
                     f"net_bestval.ckpt"}
+    if spec.get("acs_transfer"):
+        # the frozen ACS-calibrated second guide: the transfer run's best-validation weights,
+        # and the measurement's ACS as the transfer was trained on it (cfg["mri"])
+        act = spec["acs_transfer"]
+        cfg["model"]["params"]["acs_guide"] = {
+            "ckpt": f"trained_nets/guided_recon/{ANATOMY}/{run_tag()}/{act}/net_bestval.ckpt",
+            "params": dict(ACS_TRANSFER_NETS[act]),
+            "acs_lines": mri.get("acs_lines"), "center_frac": mri.get("center_frac")}
     if TRAIN_RECIPE == "sljiva":
         cfg["optimizer"] = dict(cfg["optimizer"], params=dict(
             cfg["optimizer"]["params"], lr=SLJIVA_RECIPE["lr"]))
