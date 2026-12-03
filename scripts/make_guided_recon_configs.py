@@ -465,6 +465,15 @@ MODELS["guide_split"] = dict(task="recon", guided=True, grid_base="mggrouplpds",
                              model=dict(type="GuideSplit", params=GUIDE_SPLIT_PARAMS),
                              speed=dict(training=dict(complex_conv="planar")))
 MODELS["guide_split_cal"] = dict(MODELS["guide_split"], acs_cal=GUIDE_SPLIT_CAL)
+# LOW-RANK LATENT (2026-12-03): the latent at Ms channels -- LGGS's own trick (its attention and
+# pooling run in an Mh = 64 projection; NCSR-LPDS's value bottleneck is Mv = 32). K expands Ms -> M
+# (W_beta^T's role), Kh compresses (W_alpha's), semi-orthogonal at init; the gate keys on s itself;
+# R(s) attends at min(Mh, Ms). The full-rank cells above cost ~4.5x LGGS per training step.
+for _ms in (64, 32):
+    MODELS[f"guide_split_ms{_ms}"] = dict(MODELS["guide_split"], model=dict(
+        type="GuideSplit", params=dict(GUIDE_SPLIT_PARAMS, Ms=_ms, k_Mh=None)))
+    MODELS[f"guide_split_ms{_ms}_cal"] = dict(MODELS[f"guide_split_ms{_ms}"],
+                                              acs_cal=GUIDE_SPLIT_CAL)
 
 # Depth sweep for TGVN under the reduced budget: width held at E2E-VarNet's (chans 18,
 # sens_chans 8 -- the grid's varnet cell), cascades cut. Per forward at knee R8 with a

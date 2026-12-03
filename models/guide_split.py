@@ -25,6 +25,14 @@ so K_c is linear there and its adjoint is exact in form: Kh_c z = conj(h_c) (.) 
 Wh_c learned (W_c^H at init, untied after -- as LPDS's B and A). rho0 = 0 and b0 = 4: an untrained
 K is ~W (a ~ 0.98 everywhere), the NCSR end.
 
+LOW-RANK LATENT (Ms < M, 2026-12-03): LGGS does its nonlocal work in an Mh-dim projection of the
+code (W_theta, W_phi, W_alpha: M -> Mh; W_beta^T back to M) while the code and its dual stay M;
+NCSR-LPDS's value bottleneck (W_v, W_o) does the same for its attention. Here the latent itself
+lives there: Wh_c compresses M -> Ms (W_alpha's role), W_c expands Ms -> M (W_beta^T's), so s,
+its dual, its update and R(s) all cost Ms channels, and the four 1x1 maps M Ms instead of M^2.
+Only what fits in Ms directions can be shared; the rest of each contrast is its sparse residual.
+k_Mh None keys the gate on s itself (the latent is already small); only the query is projected.
+
 R(s): LGGS's GUIDED GROUP THRESHOLD (models/guided_prox.py), on the latent's dual: s's group
 energies pooled over a self window (1x1, as LGGS) and a guide window (15x15) whose keys come from
 the guide projected into the latent, v = Wh_g A_g w. Its W's are shared by every layer (as LGGS).
@@ -77,25 +85,38 @@ from solvers.eigen import power_method
 
 class Gate1x1(nn.Module):
     """The 1x1 attention's weight a (B, nheads, h, w) in (0, 1): the latent's key against the
-    contrast's query at the same pixel, pidistance, against a sink (a sigmoid)."""
+    contrast's query at the same pixel, pidistance, against a sink (a sigmoid).
+
+    Mh None: the key IS the latent (k = s, already low-dimensional when Ms < M) and only the
+    query is projected, M -> Ms; the heads split the latent's channels. Otherwise both are
+    projected to nheads x Mh."""
 
     def __init__(self, M, Ms, Mh=32, nheads=1, rho0=0.0, bias0=4.0):
         super().__init__()
-        self.nheads, self.Mh = int(nheads), int(Mh)
-        self.Wq = Conv2d(M, self.nheads * self.Mh, 1, bias=False, complex=True)
-        self.Wk = Conv2d(Ms, self.nheads * self.Mh, 1, bias=False, complex=True)
-        with torch.no_grad():                    # W_q = W_k on matched channels at init
-            w = torch.randn(self.nheads * self.Mh, max(M, Ms), dtype=torch.complex64)
-            w = w / math.sqrt(max(M, Ms))
-            set_weight(self.Wq, w[:, :M, None, None])
-            set_weight(self.Wk, w[:, :Ms, None, None])
+        self.nheads = int(nheads)
+        self.direct = Mh is None
+        if self.direct:
+            if Ms % self.nheads:
+                raise ValueError(f"Ms = {Ms} must divide into {nheads} gate heads")
+            self.Mh = Ms // self.nheads
+            self.Wq = Conv2d(M, Ms, 1, bias=False, complex=True)   # init_filters: W^H
+            self.Wk = None
+        else:
+            self.Mh = int(Mh)
+            self.Wq = Conv2d(M, self.nheads * self.Mh, 1, bias=False, complex=True)
+            self.Wk = Conv2d(Ms, self.nheads * self.Mh, 1, bias=False, complex=True)
+            with torch.no_grad():                    # W_q = W_k on matched channels at init
+                w = torch.randn(self.nheads * self.Mh, max(M, Ms), dtype=torch.complex64)
+                w = w / math.sqrt(max(M, Ms))
+                set_weight(self.Wq, w[:, :M, None, None])
+                set_weight(self.Wk, w[:, :Ms, None, None])
         self.rho = nn.Parameter(torch.full((self.nheads,), float(rho0)))
         self.bias = nn.Parameter(torch.full((self.nheads,), float(bias0)))
 
     def forward(self, code, s):
         B, _, h, w = s.shape
         q = self.Wq(code).view(B, self.nheads, self.Mh, h, w)
-        k = self.Wk(s).view(B, self.nheads, self.Mh, h, w)
+        k = (s if self.direct else self.Wk(s)).view(B, self.nheads, self.Mh, h, w)
         sim = (k.conj() * q).sum(2).abs() - 0.5 * k.abs().pow(2).sum(2)
         sim = sim / math.sqrt(self.Mh)
         return torch.sigmoid(self.rho.view(1, -1, 1, 1) * sim + self.bias.view(1, -1, 1, 1))
@@ -134,7 +155,8 @@ class GuideSplitLayer(nn.Module):
         self.A_g = Conv2d(1, M, P, stride=stride, bias=False, complex=True)
         self.B_g = (ConvTranspose2d(M, 1, P, stride=stride, bias=False, complex=True)
                     if self.joint else None)
-        # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints, untied)
+        # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints, untied).
+        # Ms < M: W expands the low-rank latent as LGGS's W_beta^T does, Wh compresses as W_alpha
         self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
         self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True) for _ in range(2))
         self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
@@ -144,7 +166,7 @@ class GuideSplitLayer(nn.Module):
         self.prox_t = build_prox(M, dual=True, tau0=lam_t0, degrees=pdeg)
         self.prox_g = build_prox(M, dual=True, tau0=lam_g0, degrees=pdeg)
         kws = dict(prox_kws or {})
-        Mh, window = kws.pop("Mh", 64), kws.pop("window", 1)
+        Mh, window = min(int(kws.pop("Mh", 64)), Ms), kws.pop("window", 1)
         guide_window = kws.pop("guide_window", 15)
         joint_softmax = kws.pop("joint_softmax", True)
         kws.setdefault("tau0", lam_s0)
@@ -159,8 +181,11 @@ class GuideSplitLayer(nn.Module):
     # -- initialisation -----------------------------------------------------------------------
     @torch.no_grad()
     def init_filters(self, weight=None):
-        """A_t = A_g = one dictionary, B = A^H; W = I and Wh = I (Ms = M; else a truncated
-        identity): with the gates ~1 the net starts at the NCSR end, the whole guide shared."""
+        """A_t = A_g = one dictionary, B = A^H. Ms = M: W = Wh = I, so with the gates ~1 the net
+        starts at the NCSR end, the whole guide shared. Ms < M: W_t = W_g = Q, Wh = Q^H with Q
+        (M x Ms) semi-orthogonal (LGGS's W_alpha / W_beta init): s0 = Q^H A_g w, the guide's
+        codes projected onto Ms directions; what lies outside starts in the guide residual. A
+        direct-key gate's query starts as Q^H too (the query and the key in the same frame)."""
         if weight is None:
             weight = torch.randn(self.M, 1, self.P, self.P, dtype=torch.complex64)
         for A in (self.A_t, self.A_g):
@@ -168,11 +193,17 @@ class GuideSplitLayer(nn.Module):
         for B in (self.B_t, self.B_g):
             if B is not None:
                 set_weight(B, weight.conj())
-        eye = torch.eye(self.M, self.Ms, dtype=torch.complex64)
+        if self.Ms == self.M:
+            Q = torch.eye(self.M, dtype=torch.complex64)
+        else:
+            Q, _ = torch.linalg.qr(torch.randn(self.M, self.Ms, dtype=torch.complex64))
         for W in (self.W_t, self.W_g):
-            set_weight(W, eye[:, :, None, None])
+            set_weight(W, Q[:, :, None, None])
         for Wh in (self.Wh_t, self.Wh_g):
-            set_weight(Wh, eye.T.conj()[:, :, None, None])
+            set_weight(Wh, Q.T.conj()[:, :, None, None])
+        for gate in (self.gate_t, self.gate_g):
+            if gate.direct:
+                set_weight(gate.Wq, Q.T.conj()[:, :, None, None])
         return weight
 
     @torch.no_grad()

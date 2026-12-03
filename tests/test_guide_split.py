@@ -126,6 +126,23 @@ def test_checkpoint_layers_match():
         assert torch.allclose(g0[n], g1[n], rtol=1e-4, atol=1e-7), n
 
 
+def test_low_rank_latent():
+    """Ms < M: Wh W = I_Ms at init (semi-orthogonal), a direct-key gate, R(s) at Ms channels."""
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    net = GuideSplitNet(K=3, **dict(SMALL, k_Mh=None), Ms=4)
+    L = net.layers[0]
+    W = L.W_t.weight[:, :, 0, 0]
+    Wh = L.Wh_t.weight[:, :, 0, 0]
+    assert torch.allclose(Wh @ W, torch.eye(4, dtype=CF), atol=1e-5)
+    assert L.gate_t.Wk is None and L.prox_s.prox.M == 4
+    x_hat, state = net(E.forward(x_gt), guide=w, E=E)
+    assert state[2].shape[1] == 4 and state[5].shape[1] == 4
+    (x_hat - x_gt).abs().pow(2).mean().backward()
+    _check_grads(net, ["layers.0.gate_t.rho", "layers.1.Wh_g.conv_real.weight",
+                       "layers.0.W_t.conv_real.weight"])
+
+
 def test_joint_forward_backward():
     E_t, E_g = operator(seed=0), operator(seed=1)
     x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
