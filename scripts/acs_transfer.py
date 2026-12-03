@@ -215,7 +215,8 @@ def crop_batch(data, B, size, gen, dev, coords=None):
     """B size x size crops (even offsets), centred on a random anatomy pixel 80% of the time.
     `coords`: anatomy_coords(data); the crops are cut wherever `data` lives (the GPU, after
     to_device) -- the same draws from `gen` as without it. The slices' STAT_KEYS (add_stats), when
-    they have them, come along uncropped."""
+    they have them, come along uncropped. `size` >= the slices: whole slices (a NormUnet bridge);
+    slices of different sizes are then zero-padded at the bottom / right to the batch's largest."""
     out = {k: [] for k in ("gt", "w", "xa", "wa")}
     st = {k: [] for k in STAT_KEYS if k in data[0]}
     for _ in range(B):
@@ -234,6 +235,9 @@ def crop_batch(data, B, size, gen, dev, coords=None):
             out[k].append(s[k][..., y0:y0 + size, x0:x0 + size])
         for k in st:
             st[k].append(s[k])
+    hs, ws = max(t.shape[-2] for t in out["gt"]), max(t.shape[-1] for t in out["gt"])
+    for k in out:
+        out[k] = [F.pad(t, (0, ws - t.shape[-1], 0, hs - t.shape[-2])) for t in out[k]]
     out.update(st)
     return {k: torch.cat(v).to(dev) for k, v in out.items()}
 
@@ -362,7 +366,8 @@ def model_params(a):
                     n_samples=a.sb_samples or 1, sigma=a.sigma, eps=a.eps,
                     model_channels=a.sb_width,
                     channel_mult=[int(c) for c in str(a.sb_mult).split(",")],
-                    num_res_blocks=a.sb_res_blocks, image_size=a.crop, norm=a.norm)
+                    num_res_blocks=a.sb_res_blocks, image_size=a.crop, norm=a.norm,
+                    backbone=a.sb_arch, nu_chans=a.nu_chans, nu_pools=a.nu_pools)
     return dict(arch=getattr(a, "arch", "affine"), width=a.width, levels=a.levels, down=a.down,
                 hr_width=a.hr_width,
                 hr_depth=a.hr_depth, sigma=a.sigma, eps=a.eps, norm=a.norm)
@@ -432,6 +437,13 @@ def main():
     p.add_argument("--sb-samples", type=int, default=None,
                    help="i2sb: reverse runs averaged per output (default 1; with --eval-only it "
                         "overrides the trained net's)")
+    p.add_argument("--sb-arch", choices=("adm", "normunet"), default="adm",
+                   help="i2sb: the regressor -- the ADM UNet (--sb-width/--sb-mult/"
+                        "--sb-res-blocks) or the fastMRI NormUnet with the step by FiLM "
+                        "(--nu-chans/--nu-pools; 8 x 4 ~ 0.6M). The NormUnet normalizes by its "
+                        "input's own statistics: train it on whole slices (--crop 640)")
+    p.add_argument("--nu-chans", type=int, default=8, help="i2sb normunet: top-level channels")
+    p.add_argument("--nu-pools", type=int, default=4, help="i2sb normunet: pooling levels")
     p.add_argument("--sb-width", type=int, default=32, help="i2sb: ADM model_channels")
     p.add_argument("--sb-mult", default="1,2,2,4", help="i2sb: ADM channel_mult")
     p.add_argument("--sb-res-blocks", type=int, default=2, help="i2sb: ADM num_res_blocks")
@@ -579,6 +591,12 @@ def main():
                       f"start {a.sb_start})", flush=True)
         params = model_params(a)
     model = build_transfer(params).to(dev)
+    if getattr(model, "backbone", None) == "normunet" and not a.eval_only:
+        hw = max(max(s_["gt"].shape[-2:]) for s_ in train_data)
+        if a.crop < hw:
+            print(f"  WARNING: a NormUnet bridge on {a.crop} crops of up to {hw}-px slices: its "
+                  "own normalization will see crops in training and whole slices at validation "
+                  "(use --crop >= the slice)", flush=True)
     if not a.eval_only:
         if resume is None:
             with open(os.path.join(out_dir, "args.json"), "w") as f:

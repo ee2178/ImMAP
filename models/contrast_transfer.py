@@ -330,6 +330,88 @@ def bridge_endpoints(guide, x_acs, w_acs, start="guide", sigma=2.0, eps=0.01, st
     return x1, _ri(x1, x_acs / rx, w_acs / rw), rx
 
 
+class _FiLMConvBlock(nn.Module):
+    """fastMRI's ConvBlock (3x3 conv, InstanceNorm, LeakyReLU 0.2, twice; models/unet.py) with a
+    FiLM of the bridge step after each InstanceNorm, h -> (1 + g) h + b. A step fed as a constant
+    INPUT plane would not survive the first InstanceNorm (it removes each channel's mean), so it
+    goes in here. g, b start at zero: an untrained FiLM is the identity."""
+
+    def __init__(self, cin, cout, emb):
+        super().__init__()
+        self.convs = nn.ModuleList([nn.Conv2d(cin, cout, 3, padding=1, bias=False),
+                                    nn.Conv2d(cout, cout, 3, padding=1, bias=False)])
+        self.norms = nn.ModuleList([nn.InstanceNorm2d(cout), nn.InstanceNorm2d(cout)])
+        self.films = nn.ModuleList([nn.Linear(emb, 2 * cout), nn.Linear(emb, 2 * cout)])
+        for f in self.films:
+            nn.init.zeros_(f.weight)
+            nn.init.zeros_(f.bias)
+
+    def forward(self, x, e):
+        for conv, norm, film in zip(self.convs, self.norms, self.films):
+            g, b = film(e)[:, :, None, None].chunk(2, dim=1)
+            x = F.leaky_relu(norm(conv(x)) * (1 + g) + b, 0.2)
+        return x
+
+
+class StepNormUnet(nn.Module):
+    """fastMRI VarNet's NormUnet (models/normunet.py), conditioned on the bridge step: the complex
+    input channels go in planar ([Re ...; Im ...]), normalized by the mean / std of the real and
+    the imaginary group, padded to a multiple of 2^pools, through fastMRI's UNet (`chans` at the
+    top, doubling per pool; InstanceNorm + LeakyReLU) with a FiLM of the step in every conv block,
+    and the 2 output channels un-normalized with the same group stats -> one complex image.
+
+    The normalization and the InstanceNorms use the statistics of WHATEVER the net is given, so a
+    crop and its full slice are not treated alike: train it on full slices (acs_transfer.py --crop
+    >= the slice). chans 8, pools 4 ~ 0.5M parameters."""
+
+    def __init__(self, n_in, chans=8, pools=4, emb=64):
+        super().__init__()
+        from models.sb_unet import timestep_embedding
+        self._temb = timestep_embedding
+        self.pools, self.emb = int(pools), int(emb)
+        self.t_mlp = nn.Sequential(nn.Linear(self.emb, self.emb), nn.SiLU(),
+                                   nn.Linear(self.emb, self.emb))
+        ch = int(chans)
+        self.down = nn.ModuleList([_FiLMConvBlock(2 * int(n_in), ch, self.emb)])
+        for _ in range(self.pools - 1):
+            self.down.append(_FiLMConvBlock(ch, 2 * ch, self.emb))
+            ch *= 2
+        self.mid = _FiLMConvBlock(ch, 2 * ch, self.emb)
+        self.up_t, self.up = nn.ModuleList(), nn.ModuleList()
+        for _ in range(self.pools):
+            self.up_t.append(nn.Sequential(nn.ConvTranspose2d(2 * ch, ch, 2, stride=2, bias=False),
+                                           nn.InstanceNorm2d(ch), nn.LeakyReLU(0.2)))
+            self.up.append(_FiLMConvBlock(2 * ch, ch, self.emb))
+            ch //= 2
+        self.head = nn.Conv2d(2 * ch, 2, 1)
+
+    def forward(self, x, t):
+        """x: complex (B, n_in, H, W); t: (B,) bridge position in [0, 1] -> complex (B, 1, H, W)."""
+        B, n, H, W = x.shape
+        p = torch.cat([x.real, x.imag], dim=1)
+        g = p.reshape(B, 2, -1)
+        mean = g.mean(dim=2).view(B, 2, 1, 1)
+        std = g.std(dim=2).view(B, 2, 1, 1).clamp_min(1e-6)
+        p = (p.view(B, 2, n, H, W) - mean[:, :, None]) / std[:, :, None]
+        p = p.view(B, 2 * n, H, W)
+        m = 2 ** self.pools
+        ph, pw = (-H) % m, (-W) % m
+        pad = [pw // 2, pw - pw // 2, ph // 2, ph - ph // 2]
+        p = F.pad(p, pad)
+        e = self.t_mlp(self._temb(t * 1000.0, self.emb))
+        stack = []
+        for blk in self.down:
+            p = blk(p, e)
+            stack.append(p)
+            p = F.avg_pool2d(p, 2)
+        p = self.mid(p, e)
+        for up_t, blk in zip(self.up_t, self.up):
+            p = blk(torch.cat([up_t(p), stack.pop()], dim=1), e)
+        p = self.head(p)[..., pad[2]:pad[2] + H, pad[0]:pad[0] + W]
+        p = p * std + mean
+        return torch.complex(p[:, 0:1], p[:, 1:2])
+
+
 class AcsBridgeTransfer(nn.Module):
     """I2SB CONTRAST TRANSFER conditioned on the ACS (2026-12-02): a Brownian bridge from the
     guide (PD) to the target contrast (PDFS), x1 = the guide, x0 = the target, both in units of
@@ -344,6 +426,11 @@ class AcsBridgeTransfer(nn.Module):
     in eval mode the noise is seeded (`sample_seed`), so every validation sees the same draws.
     return_parts: (mean, x1, the first sample).
 
+    `backbone` (2026-12-03): "adm" -- the ADM UNet (SBUnet, `model_channels` ...); "normunet" --
+    StepNormUnet (`nu_chans`, `nu_pools`; 8 x 4 ~ 0.5M), the fastMRI NormUnet with the step by
+    FiLM, on the same inputs as complex channels [x_t, x1, x_acs / rx, w_acs / rw]. The NormUnet
+    normalizes by its input's own statistics, so train it on full slices.
+
     `norm` (2026-12-03): where rx, rw and the start's gain c come from (_norm_stats). "image" -- the
     input's whole image -- made a 256 crop in training and a 640 x 368 slice at validation land on
     different scales (act_i2sb: train loss down, val PSNR negative); "mask" uses the slice's
@@ -354,21 +441,26 @@ class AcsBridgeTransfer(nn.Module):
     def __init__(self, start="guide", tau=0.19, nfe=20, n_samples=1, sigma=2.0, eps=0.01,
                  model_channels=32, num_res_blocks=2, channel_mult=(1, 2, 2, 4),
                  attention_resolutions=(), image_size=256, n_points=1000, sample_seed=0,
-                 norm="image"):
+                 norm="image", backbone="adm", nu_chans=8, nu_pools=4):
         super().__init__()
         from models.sb_unet import SBUnet
         if norm not in NORMS:
             raise ValueError(f"norm must be in {NORMS}, got {norm!r}")
-        self.norm = norm
+        if backbone not in ("adm", "normunet"):
+            raise ValueError(f"backbone must be 'adm' or 'normunet', got {backbone!r}")
+        self.norm, self.backbone = norm, backbone
         self.start, self.tau, self.nfe = start, float(tau), int(nfe)
         self.n_samples, self.sigma, self.eps = int(n_samples), float(sigma), float(eps)
         self.n_points, self.sample_seed = int(n_points), int(sample_seed)
-        self.unet = SBUnet(C=8, out_channels=2, model_channels=int(model_channels),
-                           num_res_blocks=int(num_res_blocks),
-                           channel_mult=tuple(int(m) for m in channel_mult),
-                           attention_resolutions=tuple(attention_resolutions),
-                           image_size=int(image_size), kind="brownian", tau=self.tau,
-                           n_points=self.n_points)          # its output conv starts at zero
+        if backbone == "normunet":
+            self.unet = StepNormUnet(4, int(nu_chans), int(nu_pools))
+        else:
+            self.unet = SBUnet(C=8, out_channels=2, model_channels=int(model_channels),
+                               num_res_blocks=int(num_res_blocks),
+                               channel_mult=tuple(int(m) for m in channel_mult),
+                               attention_resolutions=tuple(attention_resolutions),
+                               image_size=int(image_size), kind="brownian", tau=self.tau,
+                               n_points=self.n_points)      # its output conv starts at zero
         self._sched = {}
 
     def sched(self, device):
@@ -380,6 +472,10 @@ class AcsBridgeTransfer(nn.Module):
         return self._sched[key]
 
     def predict(self, x_t, step, cond):
+        if self.backbone == "normunet":            # cond back to complex [x1, x_acs, w_acs]
+            cc = torch.complex(cond[:, 0::2], cond[:, 1::2])
+            t = step.to(x_t.real.dtype) / max(self.n_points - 1, 1)
+            return self.unet(torch.cat([x_t, cc], dim=1), t)
         out, _ = self.unet(torch.cat([_ri(x_t), cond], 1), step=step)
         return torch.complex(out[:, 0:1], out[:, 1:2])
 
@@ -424,8 +520,8 @@ class AcsBridgeTransfer(nn.Module):
 
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
-        return (f"start={self.start}, tau={self.tau:g}, nfe={self.nfe}, n_samples={self.n_samples}"
-                f", norm={self.norm}, params={n}")
+        return (f"backbone={self.backbone}, start={self.start}, tau={self.tau:g}, nfe={self.nfe}, "
+                f"n_samples={self.n_samples}, norm={self.norm}, params={n}")
 
 
 def build_transfer(params):
