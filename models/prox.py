@@ -397,8 +397,14 @@ class GroupThreshold(nn.Module):
                  rho_inv=True, sim_fun="distance", dK=1,
                  init_strategy="spectral_norm", subgrad_mode="rigorous",
                  attn_backend="gather", flex_block_size=128, flex_compile_mask=None,
-                 triton_block_m=64, eps=EPS, qk_init="randn", **_ignored):
+                 triton_block_m=64, eps=EPS, qk_init="randn", anchor=0.0, **_ignored):
         super().__init__()
+        # anchor c > 0 (DualCDL's group.py, 2026-12-03): xi~ = max(xi, c |z|) per atom, so the group
+        # clip keeps |prox*(z)| <= tau / c whatever the similarity does (it loses the elementwise
+        # box when Gamma puts little weight on the pixel itself). 0 (the default): xi unchanged.
+        if not 0.0 <= float(anchor) <= 1.0:
+            raise ValueError(f"anchor must be in [0, 1], got {anchor}")
+        self.anchor = float(anchor)
         if qk_init not in QK_INITS:
             raise ValueError(f"qk_init must be one of {QK_INITS}, got {qk_init!r}")
         self.qk_init = qk_init
@@ -627,7 +633,7 @@ class GroupThreshold(nn.Module):
         xi_a = self._fused_envelope(za, Gamma)
         if xi_a is None:
             xi_a = torch.sqrt(self.apply_gamma(Gamma, self._abs2_planar(za)) + self.eps)
-        xi = self.beta_apply(xi_a) if self.grouped else xi_a
+        xi = self._anchored(self.beta_apply(xi_a) if self.grouped else xi_a, z)
         return self._scale_planar_code(z, xi, tau, dual), cache
 
     def _scale_planar_code(self, z, xi, tau, dual):
@@ -775,8 +781,16 @@ class GroupThreshold(nn.Module):
         Gamma, cache = self.gamma_of(z, sigma, cache)
         za = self.Walpha(z) if self.grouped else z
         xi_a = torch.sqrt(self.apply_gamma(Gamma, _abs2(za)) + self.eps)
-        xi = self.beta_apply(xi_a) if self.grouped else xi_a
+        xi = self._anchored(self.beta_apply(xi_a) if self.grouped else xi_a, z)
         return z * F.relu(1.0 - tau / (xi + self.eps)), cache
+
+    def _anchored(self, xi, z):
+        """`max(xi, anchor |z|)` per atom (`anchor` in __init__); xi itself at anchor 0. Complex,
+        real and planar codes. The eps keeps the gradient finite at z = 0."""
+        if not getattr(self, "anchor", 0.0):
+            return xi
+        a2 = self._abs2_planar(z) if self._is_planar_state(z) else _abs2(z)
+        return torch.maximum(xi, self.anchor * torch.sqrt(a2 + self.eps))
 
     # -- subgradients (mg_group.jl) ----------------------------------------
     def subgradient(self, z, sigma=None, cache=None, mode=None):

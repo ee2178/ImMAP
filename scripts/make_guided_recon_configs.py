@@ -542,6 +542,29 @@ for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
 #   lggs_gkey_unet      the 1x1 + a small complex UNet branch (width 32: ~0.43M, under LGGS's ~1M)
 #     MODELS="lggs_gkey_conv3 lggs_gkey_conv3x2 lggs_gkey_unet" SUPPORT_MASK=1 \
 #         sbatch --array=0-2 --export=ALL torch/guided_recon_knee.sbatch
+# LGGS AT DUALCDL'S PRIOR SETTINGS (2026-12-03): the LGGS-LPDSNet arm of the DualCDL repo's TGVN
+# comparison (code/mri/train_mc.py lpds_lggs, one fully sampled guide; models.Unrolled / group.py
+# defaults), on OUR protocol (data, masks, noise, loss, optimizer, steps, thresholds' noise model):
+#   guide_window 3           their 3 x 3 guide window (ours 15)
+#   Mh 16                    their GROUPCDL_MH: 16 group channels, keys as wide (ours 64)
+#   dK 1, adj_blend off      the similarity rebuilt in every layer, not blended
+#   qk_init "torch"          W_theta = W_phi ~ U(+-1/sqrt(M)): their GroupCDL init, torch's default
+#   init_strategy            "spectral_norm": W_alpha ~ U[0, 1) over its spectral norm, W_beta =
+#                            W_alpha (GroupCDL's init; ours semi-orthogonal)
+#   temperature              already theirs: one rho per layer and key channel, from 1, >= 0.1,
+#                            noise-independent (rho_degrees 0)
+#   theta0 1                 Condat-Vu's over-relaxation (ours 0); the primal step 0.5 is the same
+#   anchor 0.25              xi~ = max(xi, 0.25 |z|) (models/prox.py)
+#   shared guide W's         no separate_guide_w, as theirs
+# NOT mirrored: their complex-linear W_theta / W_phi / W_alpha (cproj; ours stay real 1x1s), zero-mean
+# analysis filters and their filter init, and their noise-adaptive pieces (thresholds t1 x a learned
+# noise field, started at 4 noise floors). About 30x less guide attention than lggs (9 vs 225
+# candidates, 16 vs 64 key channels), refreshed 5x as often.
+#     MODELS=lggs_dualcdl SUPPORT_MASK=1 sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
+DUALCDL_LGGS = dict(guide_window=3, Mh=16, dK=1, adj_blend=False, qk_init="torch",
+                    init_strategy="spectral_norm", theta0=1.0, anchor=0.25)
+MODELS["lggs_dualcdl"] = dict(MODELS["lggs"], model=dict(MODELS["lggs"]["model"], params=dict(
+    LGGS_PARAMS, **DUALCDL_LGGS)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],

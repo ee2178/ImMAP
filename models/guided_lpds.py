@@ -425,7 +425,7 @@ class LGGSNet(nn.Module):
                  similarity_scale="learned", prox_degrees=None, guide_transfer=None,
                  separate_guide_w=False, separate_guide_conv=False, trust_codes=False,
                  trust_delta0=0.1, trust_cg_iters=5, trust_cg_iters0=10, guided=True,
-                 qk_init="randn", guide_key="pixel", guide_key_width=None):
+                 qk_init="randn", guide_key="pixel", guide_key_width=None, anchor=0.0):
         """W_theta, W_phi, W_alpha, W_beta and gamma are ONE set shared by the K layers (as in
         Sljiva's LGGS runs, `share:` in config/guided_lpdsnet.yaml, and the paper, Sec. IV-A);
         eta, theta, A, B, tau and rho stay per layer. There is no untied variant. A checkpoint
@@ -452,6 +452,9 @@ class LGGSNet(nn.Module):
                              across layers like the other W's (models/guided_prox.py)
         separate_guide_conv  the guide's own analysis conv A_g per layer, v = A_g w (A stays
                              per layer as well), projected onto the unit ball like A
+        anchor               c in [0, 1]: the group norm floored at c |z| per atom, xi~ = max(xi,
+                             c |z|), so the dual clip stays within tau / c (DualCDL's group.py;
+                             0.25 there for the clip networks); 0, the default: off
         guide_key            with separate_guide_w: the guide's KEY map W_phi^g beyond the 1x1
                              (2026-12-03; models/guided_prox.py::GuideKeyNet): "conv3" (a 3x3
                              conv), "conv3x2" (the 1x1 + 3x3 -> soft threshold -> 3x3),
@@ -522,6 +525,7 @@ class LGGSNet(nn.Module):
                         adj_blend=adj_blend, similarity_scale=similarity_scale,
                         separate_guide_w=separate_guide_w,
                         guide_key=guide_key, guide_key_width=guide_key_width,
+                        anchor=anchor,
                         # W_theta / W_phi init (models/prox.py QK_INITS): "randn" = Sljiva's;
                         # "torch" = nn.Conv2d's default, every run trained before 2026-11-25.
                         # With W_phi = W_theta at init the self branch scores its maximum (0) at
