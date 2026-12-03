@@ -106,6 +106,54 @@ z_g+ = clip_{λ_g}( z_g + A_g ḡ − K_g s̄ )                   guided: ḡ = 
 z_s+ = prox_{R*}( z_s + s̄ )                               first version: clip_{λ_s} (R = L1)
 ```
 
+### Derivation (to work through)
+
+1. **Split the objective** into a smooth part and terms composed with linear maps:
+   - u = (x, g, s), with f(u) = ½‖E_t x − y_t‖² (+ μ/2‖E_g g − y_g‖²);
+   - g₁ = λ_t‖·‖₁ on L₁u = A_t x − K_t s, g₂ = λ_g‖·‖₁ on L₂u = A_g g − K_g s, and g₃ = R on
+     L₃u = s.
+
+   So min_u f(u) + Σᵢ gᵢ(Lᵢu).
+2. **Saddle point.** Write each gᵢ through its conjugate, gᵢ(v) = max_zᵢ ⟨v, zᵢ⟩ − gᵢ*(zᵢ):
+
+   min_u max_z f(u) + ⟨Lu, z⟩ − Σᵢ gᵢ*(zᵢ).
+
+   For λ‖·‖₁ (complex, entrywise modulus), g* is the indicator of {|z_j| ≤ λ}. Check it with
+   g*(z) = sup_v Re⟨v, z⟩ − λ|v|.
+3. **Primal-dual iteration with an explicit gradient on f** (Condat–Vũ; LPDS's form):
+
+   u⁺ = u − τ(∇f(u) + Lᴴz),  ū = u⁺ + θ(u⁺ − u),  z⁺ = prox_{σg*}(z + σLū).
+
+   - ∇_x f = E_tᴴE_t x − ỹ_t, with ỹ_t = E_tᴴy_t;
+   - ∇_s f = 0, since s has no data term;
+   - Lᴴz = (A_tᴴz_t, A_gᴴz_g, z_s − K_tᴴz_t − K_gᴴz_g). Verify this from
+     ⟨Lu, z⟩ = ⟨u, Lᴴz⟩ term by term.
+4. **Dual proxes.** The prox of an indicator is a projection. With σ folded into the learned λ:
+   - for the L1 terms, prox_{g*}(v) = v · min(1, λ/|v|), the clip;
+   - in general, prox_{g*}(v) = v − prox_g(v) (Moreau, σ = 1). That's `FenchelProx`.
+5. **R(s) as a guided group threshold:**
+   - R(s) = Σ_j τ_j ξ_j(s), where ξ is s's energy pooled by an adjacency Γ, ξ = W_βᵀ√(Γ|W_α s|²).
+   - Γ is held fixed while it's used (built on refresh layers only). With Γ fixed, R is a
+     weighted group norm and prox_{R*}(v) = v · min(1, τ/ξ(v)), the group clip.
+   - The guide enters only through Γ's guide window, with keys from v_g = Kh_g A_g w.
+6. **K as a frozen 1×1 attention.**
+   - With the gate a_c = σ(ρ·sim(q_c, s) + b), K_c s = a_c ⊙ W_c(h_c ⊙ s) depends on (x, s), so the
+     problem is no longer convex.
+   - Freeze a_c at the iterate where it's built (every gate_dK layers), just as Γ is frozen. Then
+     K_c is linear.
+   - Because a_c is real, its adjoint is Kh_c z = conj(h_c) ⊙ W_cᴴ(a_c ⊙ z). Check
+     ⟨a ⊙ W(h ⊙ s), z⟩ = ⟨s, conj(h) ⊙ Wᴴ(a ⊙ z)⟩.
+7. **Unrolling.** Replace the exact adjoints by learned untied copies (B_c ≈ A_cᴴ, Wh_c ≈ W_cᴴ,
+   equal at init). Learn τ, θ and λ per layer, with λ a polynomial in the noise level σ_n.
+8. **Initial latent and gain:**
+   - Low-rank start: W = Q (M × M_s, QᴴQ = I) and Wh = Qᴴ. Then
+     s₀ = Qᴴ A_g w = argmin_s ‖A_g w − Q s‖₂: the guide's codes projected onto Q's span. The rest
+     starts in r_g.
+   - Gain: h(r) = argmin_a Σ_r′ G(r − r′)|x_acs(r′) − a w_acs(r′)|² + ε ref |a|², which is
+     h = G∗(x_acs conj w_acs) / (G∗|w_acs|² + ε ref) (`local_gain`).
+9. **Special case.** λ_g → ∞ forces A_g w = K_g s. With K_g = I this gives s = A_g w and the target
+   term ‖A_t x − K_t A_g w‖₁, NCSR-LPDS's guide prediction with K_t in place of βΓ_zw.
+
 **Cold start, from the NCSR end:**
 - x = ỹ_t; g = w (guided) or ỹ_g (joint);
 - s = K_g^H A_g g, which is A_g g with K_g = I at init: the whole guide starts out shared;
