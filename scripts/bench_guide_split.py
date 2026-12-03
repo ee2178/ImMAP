@@ -27,10 +27,12 @@ from scripts import make_guided_recon_configs as gen         # noqa: E402
 
 
 def cell(name):
-    """(model block, training speed flags) of a config cell; "<cell>+ckpt" checkpoints every
-    layer (GuideSplitNet / NCSRLPDSNet checkpoint_layers)."""
-    ckpt = name.endswith("+ckpt")
-    spec = gen.MODELS[name[:-len("+ckpt")] if ckpt else name]
+    """(model block, training speed flags) of a config cell. Suffixes: "+ckpt" checkpoints every
+    layer (GuideSplitNet / NCSRLPDSNet checkpoint_layers); "+eager" drops the planar state and
+    the compiled glue (the planar complex conv only)."""
+    base, *opts = name.split("+")
+    ckpt, eager = "ckpt" in opts, "eager" in opts
+    spec = gen.MODELS[base]
     params = dict(spec["model"]["params"])
     if ckpt:
         params["checkpoint_layers"] = True
@@ -38,7 +40,10 @@ def cell(name):
     params.update(speed.get("params") or {})
     if spec.get("acs_cal"):
         params["acs_cal"] = dict(spec["acs_cal"], acs_lines=None, center_frac=0.04)
-    return dict(type=spec["model"]["type"], params=params), dict(speed.get("training") or {})
+    flags = dict(speed.get("training") or {})
+    if eager:
+        flags = dict(complex_conv=flags.get("complex_conv", "planar"))
+    return dict(type=spec["model"]["type"], params=params), flags
 
 
 class speed_mode:
@@ -115,6 +120,36 @@ def time_step(name, K, args, device):
     return dict(s=s, gb=mem, params=n_par)
 
 
+def agree(name, K, args, device):
+    """The cell fused (its speed flags) vs "+eager" at K layers, the same weights and data: output
+    and per-parameter gradient differences. Prints and returns the worst."""
+    res = []
+    for arm in (name + "+eager", name):
+        block, flags = cell(arm)
+        block["params"]["K"] = K
+        with speed_mode(flags):
+            torch.manual_seed(0)
+            net = build_model({"model": block}).to(device)
+            E = operator(args.H, args.W, args.coils, 8, device)
+            g = torch.Generator().manual_seed(1)
+            x = torch.randn(1, 1, args.H, args.W, dtype=torch.complex64, generator=g).to(device)
+            w = torch.randn(1, 1, args.H, args.W, dtype=torch.complex64, generator=g).to(device)
+            out = net(E.forward(x), guide=w, E=E)[0]
+            (out - x).abs().mean().backward()
+            res.append((out.detach(), {n: p.grad.detach().clone()
+                                       for n, p in net.named_parameters() if p.grad is not None}))
+            del net
+    (o0, g0), (o1, g1) = res
+    out_err = float((o0 - o1).abs().max() / o0.abs().max())
+    rel = {n: float((g0[n] - g1.get(n, torch.zeros_like(g0[n]))).norm()
+                    / (g0[n].norm() + 1e-30)) for n in g0}
+    top = sorted(rel.items(), key=lambda kv: -kv[1])[:3]
+    med = sorted(rel.values())[len(rel) // 2]
+    print(f"[agree] {name} K={K}: output rel err {out_err:.1e}; gradient ||dg||/||g|| median "
+          f"{med:.1e}, worst {', '.join(f'{n} {v:.1e}' for n, v in top)}", flush=True)
+    return out_err, med
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -127,9 +162,14 @@ def main():
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--iters", type=int, default=7)
     ap.add_argument("--out", default=None, help="write the table as JSON here")
+    ap.add_argument("--agree", nargs="*", default=[],
+                    help="cells to check fused against +eager first (K = --agree-K)")
+    ap.add_argument("--agree-K", type=int, default=4)
     args = ap.parse_args()
     device = torch.device("cuda")
     print(f"[bench] {torch.cuda.get_device_name(0)}, torch {torch.__version__}", flush=True)
+    for name in args.agree:
+        agree(name, args.agree_K, args, device)
     res = {}
     for name in args.arms:
         for K in args.Ks:

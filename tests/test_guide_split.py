@@ -143,6 +143,56 @@ def test_low_rank_latent():
                        "layers.0.W_t.conv_real.weight"])
 
 
+def _run(net_kws, planar, joint=False, seed=5):
+    """(output(s), {param: grad}) under the complex or the planar + compiled glue path."""
+    from models import compile_glue
+    from models.components import set_complex_mode
+    from models.mg_lpds import set_planar_state
+    keep = (set_planar_state(None), compile_glue.set_mode(None), set_complex_mode(None))
+    set_planar_state(planar)
+    compile_glue.set_mode("aot_eager" if planar else None)
+    set_complex_mode("planar" if planar else "gauss")
+    try:
+        torch.manual_seed(seed)
+        net = GuideSplitNet(K=4, dK=2, joint=joint, **net_kws)
+        E_t, E_g = operator(seed=0), operator(seed=1)
+        g = torch.Generator().manual_seed(9)
+        x_gt = torch.randn(1, 1, 32, 24, dtype=CF, generator=g)
+        w = torch.randn(1, 1, 32, 24, dtype=CF, generator=g)
+        if joint:
+            out = net(E_t.forward(x_gt), E=E_t, y_g=E_g.forward(w), E_g=E_g)
+            outs = (out[0], out[2])
+        else:
+            outs = (net(E_t.forward(x_gt), guide=w, E=E_t)[0],)
+        sum((o - t).abs().pow(2).mean() for o, t in zip(outs, (x_gt, w))).backward()
+        return ([o.detach() for o in outs],
+                {n: p.grad.clone() for n, p in net.named_parameters() if p.grad is not None})
+    finally:
+        set_planar_state(keep[0])
+        compile_glue.set_mode(keep[1])
+        set_complex_mode(keep[2])
+
+
+def test_planar_compiled_matches_complex():
+    """The planar state with the compiled glue is the same map: guided with the ACS gain, two
+    gate heads and a low-rank latent; and joint."""
+    cases = [(dict(SMALL, k_Mh=None, k_heads=2, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
+             (dict(SMALL, Ms=4, k_Mh=None, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
+             (dict(SMALL, Ms=6), True)]
+    for kws, joint in cases:
+        (o0, g0), (o1, g1) = (_run(kws, p, joint) for p in (False, True))
+        for a, b in zip(o0, o1):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
+        # a compiled piece returns a ZERO gradient where autograd's eager graph has none (the
+        # last layer's theta: its over-relaxed iterates reach no output)
+        for n in set(g0) ^ set(g1):
+            assert float((g0.get(n, g1.get(n))).abs().max()) == 0.0, n
+        top = max(float(v.norm()) for v in g0.values())
+        for n in set(g0) & set(g1):
+            err = float((g0[n] - g1[n]).norm())
+            assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, err, float(g0[n].norm()))
+
+
 def test_joint_forward_backward():
     E_t, E_g = operator(seed=0), operator(seed=1)
     x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)

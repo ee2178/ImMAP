@@ -463,7 +463,9 @@ GUIDE_SPLIT_PARAMS = dict(K=30, M=169, Ms=169, P=7, s=2, lam_t0=1e-3, lam_g0=1e-
 GUIDE_SPLIT_CAL = dict(sigma=2.0, eps=0.01)
 MODELS["guide_split"] = dict(task="recon", guided=True, grid_base="mggrouplpds", pad_multiple=2,
                              model=dict(type="GuideSplit", params=GUIDE_SPLIT_PARAMS),
-                             speed=dict(training=dict(complex_conv="planar")))
+                             # LGGS's speed settings (2026-12-03: the planar state and the
+                             # compiled glue, models/guide_split.py PLANAR STATE)
+                             speed=dict(training=LGGS_SPEED_TRAINING))
 MODELS["guide_split_cal"] = dict(MODELS["guide_split"], acs_cal=GUIDE_SPLIT_CAL)
 # LOW-RANK LATENT (2026-12-03): the latent at Ms channels -- LGGS's own trick (its attention and
 # pooling run in an Mh = 64 projection; NCSR-LPDS's value bottleneck is Mv = 32). K expands Ms -> M

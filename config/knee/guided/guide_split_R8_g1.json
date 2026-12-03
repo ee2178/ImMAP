@@ -98,7 +98,9 @@
         "backtrack_thresh": null,
         "backtrack_factor": 0.9,
         "metric_range": 1.0,
-        "complex_conv": "planar"
+        "planar_state": true,
+        "complex_conv": "planar",
+        "guided_compile": true
     },
     "mri": {
         "R": 8,

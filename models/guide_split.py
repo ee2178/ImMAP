@@ -71,10 +71,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from models import compile_glue
 from models.base import batched_projection, project_conv, set_weight
-from models.components import Conv2d, ConvTranspose2d
+from models.components import Conv2d, ConvTranspose2d, to_complex, to_planar
 from models.guided_prox import as_guide_list, build_guided_prox
-from models.lpds import gram
+from models.guided_lpds import _primal_step
+from models.lpds import _per_channel, gram
 from models.prox import Polynomial, build_prox
 from operators.identity import Identity
 from operators.padding import calc_pad_2d
@@ -129,6 +131,63 @@ def _heads(a, z):
         return a * z
     B, M, h, w = z.shape
     return (a.unsqueeze(2) * z.view(B, nh, M // nh, h, w)).view(B, M, h, w)
+
+
+# -- PLANAR STATE (2026-12-03) ----------------------------------------------------------------------
+# Under `training.planar_state` the iterates are real [re; im] tensors (LGGS's layout: channel m
+# pairs with m + C). The convs and both proxes take that form as it is (planar convs, the fused
+# triton clip of SoftThreshold, the guided prox's planar compiled path); the elementwise glue
+# between them is below, pure functions that `compile_glue` (training.guided_compile) fuses into
+# one kernel each, forward and backward. Same maps as the complex path, to fp roundoff.
+def _glue_gate(q, k, rho, bias, nheads):
+    """The 1x1 attention's weight from planar q, k (B, 2 nh d, h, w): sigmoid(rho sim + bias),
+    sim = (|k^H q| - |k|^2 / 2) / sqrt(d) per head."""
+    B, C2, H, W = q.shape
+    d = C2 // 2 // nheads
+    q5 = q.reshape(B, 2, nheads, d, H, W)
+    k5 = k.reshape(B, 2, nheads, d, H, W)
+    qr, qi, kr, ki = q5[:, 0], q5[:, 1], k5[:, 0], k5[:, 1]
+    re = (kr * qr + ki * qi).sum(2)
+    im = (kr * qi - ki * qr).sum(2)
+    kk = (k5 * k5).sum(dim=(1, 3))
+    sim = (torch.sqrt(re * re + im * im + 1e-20) - 0.5 * kk) / math.sqrt(d)
+    return torch.sigmoid(rho.view(1, -1, 1, 1) * sim + bias.view(1, -1, 1, 1))
+
+
+def _glue_heads(a, z):
+    """a (B, nh, h, w) over a planar z's channels in nh groups (both halves alike)."""
+    B, C2, H, W = z.shape
+    nh = a.shape[1]
+    return (z.reshape(B, 2, nh, C2 // 2 // nh, H, W)
+            * a.reshape(B, 1, nh, 1, H, W)).reshape(z.shape)
+
+
+def _glue_dual_pre(z, Ax, Ws, a):
+    """z + A x - a (.) W s: the residual dual's prox argument."""
+    return z + Ax - _glue_heads(a, Ws)
+
+
+def _glue_latent_step(s, z_s, kt, kg, tau, theta):
+    s_new = s - tau * (z_s - kt - kg)
+    return s_new, s_new + theta * (s_new - s)
+
+
+def _glue_cmul(h, s, conj):
+    """h (.) s, or conj(h) (.) s, with h planar (B, 2, h, w) and s planar (B, 2C, h, w)."""
+    B, C2, H, W = s.shape
+    s5 = s.reshape(B, 2, C2 // 2, H, W)
+    sr, si = s5[:, 0], s5[:, 1]
+    hr, hi = h[:, :1], h[:, 1:]
+    if conj:
+        hi = -hi
+    return torch.stack((hr * sr - hi * si, hr * si + hi * sr), dim=1).reshape(s.shape)
+
+
+def _glue_gain(h, beta):
+    """h_eff = 1 + beta (h - 1) on a planar gain (B, 2, h, w)."""
+    one = torch.zeros_like(h)
+    one[:, :1] = 1.0
+    return one + beta * (h - one)
 
 
 class GuideSplitLayer(nn.Module):
@@ -232,14 +291,41 @@ class GuideSplitLayer(nn.Module):
 
     # -- the K maps ---------------------------------------------------------------------------
     def _h(self, h):
-        return None if h is None else 1 + self.cal_beta * (h - 1)
+        if h is None:
+            return None
+        if not h.is_complex():                                     # planar (B, 2, h, w)
+            return compile_glue.compiled(_glue_gain)(h, self.cal_beta)
+        return 1 + self.cal_beta * (h - 1)
+
+    @staticmethod
+    def _hs(h, s, conj=False):
+        if h is None:
+            return s
+        if not s.is_complex():
+            return compile_glue.compiled(_glue_cmul)(h, s, conj)
+        return (h.conj() if conj else h) * s
 
     def K(self, W, a, s, h=None):
-        return _heads(a, W(s if h is None else h * s))
+        Ws = W(self._hs(h, s))
+        return _heads(a, Ws) if Ws.is_complex() else compile_glue.compiled(_glue_heads)(a, Ws)
 
     def Kh(self, Wh, a, z, h=None):
-        out = Wh(_heads(a, z))
-        return out if h is None else h.conj() * out
+        za = _heads(a, z) if z.is_complex() else compile_glue.compiled(_glue_heads)(a, z)
+        return self._hs(h, Wh(za), conj=True)
+
+    @staticmethod
+    def _gate(gate, code, s):
+        if s.is_complex():
+            return gate(code, s)
+        k = s if gate.direct else gate.Wk(s)
+        return compile_glue.compiled(_glue_gate)(gate.Wq(code), k, gate.rho, gate.bias,
+                                                 gate.nheads)
+
+    def _dual_arg(self, z, Ax, W, a, s, h=None):
+        """z + A x - K s, the residual dual's prox argument."""
+        if z.is_complex():
+            return z + Ax - self.K(W, a, s, h)
+        return compile_glue.compiled(_glue_dual_pre)(z, Ax, W(self._hs(h, s)), a)
 
     def guide_latent(self, g):
         """The guide in the latent, for R(s)'s guide window: v = Wh_g A_g g."""
@@ -249,38 +335,46 @@ class GuideSplitLayer(nn.Module):
     def cold_start(self, y_t, g, sigma=None, h=None, cache=None):
         x, Ag, Ax = y_t, self.A_g(g), self.A_t(y_t)
         s = self.Wh_g(Ag)
-        a_t, a_g = self.gate_t(Ax, s), self.gate_g(Ag, s)
+        a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
         he = self._h(h)
-        z_t, _ = self.prox_t(Ax - self.K(self.W_t, a_t, s, he), sigma, None)
-        z_g, _ = self.prox_g(Ag - self.K(self.W_g, a_g, s), sigma, None)
+        z_t, _ = self.prox_t(self._dual_arg(torch.zeros_like(Ax), Ax, self.W_t, a_t, s, he),
+                             sigma, None)
+        z_g, _ = self.prox_g(self._dual_arg(torch.zeros_like(Ag), Ag, self.W_g, a_g, s),
+                             sigma, None)
         z_s, cache = self.prox_s(s, [s], sigma, cache)              # v = Wh_g A_g g = s here
         return (x, g, s, z_t, z_g, z_s), cache
 
     def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None):
         x, g, s, z_t, z_g, z_s = state
+        planar = not x.is_complex()                  # the planar state (GuideSplitNet)
         he = self._h(h)
         Ag = self.A_g(g)                             # guided: g = w, so this is A_g w throughout
-        a_t = self.gate_t(self.A_t(x), s)            # the 1x1 attention, fixed for this sweep
-        a_g = self.gate_g(Ag, s)
+        a_t = self._gate(self.gate_t, self.A_t(x), s)   # the 1x1 attention, fixed for this sweep
+        a_g = self._gate(self.gate_g, Ag, s)
         tau_x, th = self.tau_x(sigma, ref=x), self.theta(sigma, ref=x)
-        x_new = x - tau_x * (gram(E_t, x) - y_t + self.B_t(z_t))
+        tau_s = self.tau_s(sigma, ref=s)
+        if planar:
+            tau_s = _per_channel(tau_s, s)
+        step = compile_glue.compiled(_primal_step) if planar else _primal_step
+        x_new, x_bar = step(x, gram(E_t, x, planar) - y_t, self.B_t(z_t), tau_x, th)
         if self.joint:
             if y_g is None:
                 raise ValueError("a joint GuideSplitLayer needs the guide's y~_g (and E_g)")
-            g_new = g - self.tau_g(sigma, ref=g) * (gram(E_g, g) - y_g + self.B_g(z_g))
+            g_new, g_bar = step(g, gram(E_g, g, planar) - y_g, self.B_g(z_g),
+                                self.tau_g(sigma, ref=g), th)
         else:
             g_new = g
-        s_new = s - self.tau_s(sigma, ref=s) * (z_s - self.Kh(self.Wh_t, a_t, z_t, he)
-                                                - self.Kh(self.Wh_g, a_g, z_g))
-        x_bar = x_new + th * (x_new - x)
-        s_bar = s_new + th * (s_new - s)
+        lstep = compile_glue.compiled(_glue_latent_step) if planar else _glue_latent_step
+        s_new, s_bar = lstep(s, z_s, self.Kh(self.Wh_t, a_t, z_t, he),
+                             self.Kh(self.Wh_g, a_g, z_g), tau_s, th)
         if self.joint:
-            Ag_bar = self.A_g(g_new + th * (g_new - g))
+            Ag_bar = self.A_g(g_bar)
             v = [self.Wh_g(Ag_bar)]
         else:
             Ag_bar, v = Ag, [self.Wh_g(Ag)]
-        z_t, _ = self.prox_t(z_t + self.A_t(x_bar) - self.K(self.W_t, a_t, s_bar, he), sigma, None)
-        z_g, _ = self.prox_g(z_g + Ag_bar - self.K(self.W_g, a_g, s_bar), sigma, None)
+        z_t, _ = self.prox_t(self._dual_arg(z_t, self.A_t(x_bar), self.W_t, a_t, s_bar, he),
+                             sigma, None)
+        z_g, _ = self.prox_g(self._dual_arg(z_g, Ag_bar, self.W_g, a_g, s_bar), sigma, None)
         z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
         return (x_new, g_new, s_new, z_t, z_g, z_s), cache
 
@@ -406,6 +500,14 @@ class GuideSplitNet(nn.Module):
                 raise ValueError("a guided GuideSplitNet needs the guide image")
             yg_t, g0 = None, self._prep_guide(guide, y_t)
         h = None if h_img is None else self._to_code_grid(h_img.to(y_t.dtype), y_t)
+        planar = self.planar_state_active() and torch.is_complex(y_t)
+        if planar:
+            # the iterates real [re; im] from here to the read-out (LGGSNet._sweeps does the same)
+            y_t, g0 = to_planar(y_t), to_planar(g0)
+            yg_t = None if yg_t is None else to_planar(yg_t)
+            h = None if h is None else to_planar(h)
+            if state is not None:
+                state = tuple(to_planar(t) for t in state)
         cache = {}
         if state is None:
             state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache)
@@ -416,10 +518,20 @@ class GuideSplitNet(nn.Module):
                                                   cache)
             else:
                 state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache)
+        if planar:
+            state = tuple(to_complex(t) for t in state)
         x_hat = post(state[0], params)
         if self.joint:
             return x_hat, state, post_g(state[1], params_g)
         return x_hat, state
+
+    @staticmethod
+    def planar_state_active():
+        """Carry the iterates planar? The process-wide switch LGGS uses (`training.planar_state`,
+        IMMAP_PLANAR_STATE; models/mg_lpds.py::set_planar_state). Changes no parameter and, to
+        fp roundoff, no output or gradient."""
+        from models.mg_lpds import MGLPDSNet
+        return bool(MGLPDSNet.PLANAR_STATE)
 
     @staticmethod
     def _checkpointed(layer, state, y_t, E_t, sigma, y_g, E_g, h, cache):
