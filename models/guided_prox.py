@@ -122,7 +122,7 @@ from models.circulant_triton import TritonAdjacency
 from models.circulant_window import WindowAdjacency
 from models import compile_glue
 from models.components import to_complex
-from models.prox import GroupThreshold, Polynomial
+from models.prox import GroupThreshold, PixelConv, Polynomial
 
 
 def merge_joint(outs, lses, nheads):
@@ -262,6 +262,8 @@ class ProjectedGuide:
             return False
         if a.conv_imag is not None and a.conv_imag.bias is not None:
             return False
+        if not all(isinstance(p, PixelConv) for p in (prox.guide_Walpha, prox.guide_Wphi)):
+            return False                       # a GuideKeyNet is not a 1x1: no pre-composition
         if any(p.conv.bias is not None for p in (prox.guide_Walpha, prox.guide_Wphi)):
             return False
         return w.dim() == 4 and w.shape[1] == a.conv_real.in_channels
@@ -333,6 +335,152 @@ class ProjectedGuide:
         return self._phi
 
 
+# ---------------------------------------------------------------------------
+#  A richer guide key map (2026-12-03)
+# ---------------------------------------------------------------------------
+GUIDE_KEYS = ("pixel", "conv3", "conv3x2", "unet")
+
+
+def _real_apply(f, x):
+    """A real-weighted map `f` on a complex tensor, `f(Re x) + i f(Im x)`, in ONE call (the halves
+    stacked on the batch axis) -- linear maps only; PixelConv's convention."""
+    B = x.shape[0]
+    o = f(torch.cat([x.real, x.imag], dim=0))
+    return torch.complex(o[:B], o[B:])
+
+
+class _ComplexThreshold(nn.Module):
+    """sgn(z) relu(|z| - t): the complex soft threshold, one learned t per channel (init 0, the
+    identity). Equivariant to a global phase, unlike a ReLU on Re / Im, so the guide keys still
+    rotate with the guide's phase and the phase-invariant similarity keeps its meaning."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.t = nn.Parameter(torch.zeros(1, int(c), 1, 1))
+
+    def forward(self, z):
+        a = z.abs()
+        return z * (F.relu(a - self.t) / a.clamp_min(1e-12))
+
+
+class _KeyUNet(nn.Module):
+    """A small complex UNet, cin -> cout codes: 3x3 convs with real weights, the complex soft
+    threshold between them, average-pool down / bilinear up. `widths` per level."""
+
+    def __init__(self, cin, cout, widths=(32, 64, 96)):
+        super().__init__()
+        ws = [int(w) for w in widths]
+
+        def conv(a, b, k=3):
+            return nn.Conv2d(a, b, k, padding=k // 2, bias=False)
+        self.down = nn.ModuleList()
+        self.dthr = nn.ModuleList()
+        for i, w in enumerate(ws):
+            self.down.append(nn.ModuleList([conv(cin if i == 0 else ws[i - 1], w), conv(w, w)]))
+            self.dthr.append(nn.ModuleList([_ComplexThreshold(w), _ComplexThreshold(w)]))
+        self.up = nn.ModuleList()
+        self.uthr = nn.ModuleList()
+        for i in range(len(ws) - 1):
+            self.up.append(nn.ModuleList([conv(ws[i] + ws[i + 1], ws[i]), conv(ws[i], ws[i])]))
+            self.uthr.append(nn.ModuleList([_ComplexThreshold(ws[i]), _ComplexThreshold(ws[i])]))
+        self.head = conv(ws[0], cout, 1)
+        self.m = 2 ** (len(ws) - 1)
+
+    def forward(self, z):
+        H, W = z.shape[-2:]
+        ph, pw = (-H) % self.m, (-W) % self.m
+        if ph or pw:
+            z = _real_apply(lambda t: F.pad(t, (0, pw, 0, ph), mode="reflect"), z)
+        skips = []
+        for i, ((c1, c2), (t1, t2)) in enumerate(zip(self.down, self.dthr)):
+            if i:
+                z = _real_apply(lambda t: F.avg_pool2d(t, 2), z)
+            z = t2(_real_apply(c2, t1(_real_apply(c1, z))))
+            skips.append(z)
+        for i in reversed(range(len(self.up))):
+            s = skips[i]
+            z = _real_apply(lambda t: F.interpolate(t, size=s.shape[-2:], mode="bilinear",
+                                                    align_corners=False), z)
+            (c1, c2), (t1, t2) = self.up[i], self.uthr[i]
+            z = t2(_real_apply(c2, t1(_real_apply(c1, torch.cat([s, z], dim=1)))))
+        return _real_apply(self.head, z)[..., :H, :W]
+
+
+class GuideKeyNet(nn.Module):
+    """W_phi^g, the guide's KEY map (separate_guide_w), beyond LGGS's 1x1 -- a cheap way to let
+    a guide of another contrast reach the target's key space (`guide_key`):
+
+        conv3     one 3x3 conv, Mh x M x 3 x 3 (~97k at LGGS's 169 -> 64), REPLACING the 1x1;
+                  its centre tap starts at the 1x1's weights, the rest at zero
+        conv3x2   the 1x1 plus a branch 3x3 -> soft threshold -> 3x3 (hidden Mh, ~145k in all)
+        unet      the 1x1 plus a branch: a small complex UNet (`width` x (1, 2, 3) over three
+                  levels, ~0.43M at width 32; a few hundred k against LGGS's ~1M)
+
+    The branches' last conv starts at zero, so EVERY variant starts as lggs_guide_w exactly.
+    Real weights on complex codes (PixelConv's convention); the soft threshold is phase-
+    equivariant (_ComplexThreshold). Takes and returns a complex latent or the planar state
+    ([re; im] on the channel axis), as PixelConv does. Not a linear map, so ProjectedGuide's
+    pre-composition with the analysis conv is off for it (the latent is formed instead)."""
+
+    def __init__(self, base, kind, width=None):
+        super().__init__()
+        if kind not in GUIDE_KEYS[1:]:
+            raise ValueError(f"guide_key must be one of {GUIDE_KEYS}, got {kind!r}")
+        self.kind, self.cin, self.cout = kind, base.cin, base.cout
+        w0 = base.weight.detach()                                     # (cout, cin / g, 1, 1)
+        if kind == "conv3":
+            self.lin = nn.Conv2d(self.cin, self.cout, 3, padding=1, bias=False,
+                                 groups=base.groups)
+            with torch.no_grad():
+                self.lin.weight.zero_()
+                self.lin.weight[:, :, 1:2, 1:2].copy_(w0)
+            self.branch = None
+        else:
+            self.lin = nn.Conv2d(self.cin, self.cout, 1, bias=False, groups=base.groups)
+            with torch.no_grad():
+                self.lin.weight.copy_(w0)
+            if kind == "conv3x2":
+                h = int(width or self.cout)
+                self.branch = nn.ModuleList([nn.Conv2d(self.cin, h, 3, padding=1, bias=False),
+                                             _ComplexThreshold(h),
+                                             nn.Conv2d(h, self.cout, 3, padding=1, bias=False)])
+                last = self.branch[2]
+            else:
+                w = int(width or 32)
+                self.branch = _KeyUNet(self.cin, self.cout, (w, 2 * w, 3 * w))
+                last = self.branch.head
+            with torch.no_grad():
+                last.weight.zero_()
+
+    @property
+    def weight(self):
+        """The linear path's weight (the 1x1's, or the 3x3's): what diagnostics read."""
+        return self.lin.weight
+
+    def _complex(self, z):
+        if self.kind == "conv3":
+            return _real_apply(self.lin, z)
+        out = _real_apply(self.lin, z)
+        if isinstance(self.branch, nn.ModuleList):
+            c1, thr, c2 = self.branch
+            return out + _real_apply(c2, thr(_real_apply(c1, z)))
+        return out + self.branch(z)
+
+    def forward(self, x):
+        if torch.is_complex(x):
+            return self._complex(x)
+        if x.dim() == 4 and x.shape[1] == 2 * self.cin:                 # the planar state
+            o = self._complex(torch.complex(x[:, :self.cin], x[:, self.cin:]))
+            return torch.cat([o.real, o.imag], dim=1)
+        if self.kind == "conv3":                                       # a real latent
+            return self.lin(x)
+        return self._complex(torch.complex(x, torch.zeros_like(x))).real
+
+    def extra_repr(self):
+        n = sum(p.numel() for p in self.parameters())
+        return f"kind={self.kind}, {self.cin} -> {self.cout}, params={n}"
+
+
 class GuidedGroupThreshold(GroupThreshold):
     """`GroupThreshold` with one extra adjacency per guide.  See module docstring.
 
@@ -357,13 +505,25 @@ class GuidedGroupThreshold(GroupThreshold):
 
     def __init__(self, M, guide_window=None, joint_softmax=True, guide_blend=None,
                  guide_gain0=1.0, triton_materialize=False, self_sim_fun=None,
-                 adj_blend=True, similarity_scale="learned", separate_guide_w=False, **kws):
+                 adj_blend=True, similarity_scale="learned", separate_guide_w=False,
+                 guide_key="pixel", guide_key_width=None, **kws):
         super().__init__(M, **kws)
         # the guide's own key / energy transforms (module docstring); copies of the image's
         self.separate_guide_w = bool(separate_guide_w) and self.grouped
+        if guide_key not in GUIDE_KEYS:
+            raise ValueError(f"guide_key must be one of {GUIDE_KEYS}, got {guide_key!r}")
+        if guide_key != "pixel" and not self.separate_guide_w:
+            raise ValueError(f"guide_key={guide_key!r} replaces the guide's OWN W_phi^g: it "
+                             f"needs separate_guide_w=True and a grouped prox (Mh set)")
+        self.guide_key = guide_key
         if self.separate_guide_w:
             self.Wphi_g = copy.deepcopy(self.Wphi)
             self.Walpha_g = copy.deepcopy(self.Walpha)
+            if guide_key != "pixel":                    # GuideKeyNet: starts as the 1x1 copy
+                # built on a forked RNG, so every later init draws what it draws without it: a
+                # guide_key net starts bitwise as the separate_guide_w one of the same seed
+                with torch.random.fork_rng(devices=[]):
+                    self.Wphi_g = GuideKeyNet(self.Wphi_g, guide_key, guide_key_width)
         # Paper-alignment switches (notes/lggs_paper_alignment.md). Defaults are the port's
         # behaviour, so existing configs and checkpoints are unchanged.
         #   self_sim_fun      similarity of the SELF block S_zz; None = `sim_fun`, as before.
@@ -774,7 +934,8 @@ class GuidedGroupThreshold(GroupThreshold):
 
     def extra_repr(self):
         return (f"{super().extra_repr()}, guide_window={self.guide_window}, "
-                f"guide_blend={self.guide_blend}, separate_guide_w={self.separate_guide_w}")
+                f"guide_blend={self.guide_blend}, separate_guide_w={self.separate_guide_w}, "
+                f"guide_key={self.guide_key}")
 
 
 class GuidedFenchelProx(nn.Module):

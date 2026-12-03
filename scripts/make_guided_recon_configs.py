@@ -533,6 +533,21 @@ for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
     MODELS[f"{_base}_qkrandn"] = dict(
         MODELS[_base], model=dict(MODELS[_base]["model"], params=dict(
             MODELS[_base]["model"]["params"], qk_init="randn")))
+# RICHER GUIDE KEY MAPS (2026-12-03): lggs_guide_w_qkrandn with the guide's own key map W_phi^g
+# (169 -> 64 codes) grown past the 1x1, the cheapest way to let PD reach the PDFS target's key
+# space without a contrast-transfer net (models/guided_prox.py::GuideKeyNet). Each starts exactly
+# as lggs_guide_w_qkrandn; the image's own W_phi and everything else are unchanged:
+#   lggs_gkey_conv3     W_phi^g a 3x3 conv (~97k; the 1x1's weights at its centre tap)
+#   lggs_gkey_conv3x2   the 1x1 + a 3x3 -> complex soft threshold -> 3x3 branch (~0.15M)
+#   lggs_gkey_unet      the 1x1 + a small complex UNet branch (width 32: ~0.43M, under LGGS's ~1M)
+#     MODELS="lggs_gkey_conv3 lggs_gkey_conv3x2 lggs_gkey_unet" SUPPORT_MASK=1 \
+#         sbatch --array=0-2 --export=ALL torch/guided_recon_knee.sbatch
+for _kind in ("conv3", "conv3x2", "unet"):
+    MODELS[f"lggs_gkey_{_kind}"] = dict(
+        MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
+                                                   params=dict(MODELS["lggs_guide_w_qkrandn"]
+                                                               ["model"]["params"],
+                                                               guide_key=_kind)))
 for _base in ("lpdsnet", "tgvn_c6", "lggs_guide_w"):
     MODELS[f"{_base}_ssdu"] = dict(
         MODELS[_base], training=dict(MODELS[_base].get("training") or {}, **SSDU_TRAINING))
