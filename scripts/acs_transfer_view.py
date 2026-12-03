@@ -15,6 +15,10 @@ inside the anatomy:
 
 Under each image: the complex NRMSE inside the anatomy (acs_transfer.py's "nrmse").
 
+--spread n: instead of a random draw, score EVERY val slice with the last run's net and show n of
+them evenly spread from its best to its worst (where the transfer stops working). --size: inches
+per panel (at --dpi; ~3 keeps the anatomy near its native pixels).
+
     python scripts/acs_transfer_view.py --cache .../acs_transfer_cache.pt \
         trained_nets/guided_recon/knee/s4_noise-vlow_supp/act_base \
         trained_nets/guided_recon/knee/s4_noise-vlow_supp/act_code --n 6 --out act_view.png
@@ -66,6 +70,10 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="act_view.png")
     p.add_argument("--gain", type=float, default=4.0, help="residual gain")
+    p.add_argument("--spread", type=int, default=0,
+                   help="n val slices from the last net's best to its worst (scores all of them)")
+    p.add_argument("--size", type=float, default=1.9, help="inches per panel (width)")
+    p.add_argument("--dpi", type=int, default=100)
     p.add_argument("--sb-samples", type=int, default=None,
                    help="I2SB transfer nets: reverse runs averaged (default: the net's own)")
     a = p.parse_args()
@@ -76,7 +84,6 @@ def main():
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     val = load_val(a.cache)
-    idx = a.idx if a.idx else sorted(random.Random(a.seed).sample(range(len(val)), min(a.n, len(val))))
     nets = []
     for r in a.runs:
         net, ck = load_net(r, a.ckpt, dev, a.sb_samples)
@@ -85,6 +92,26 @@ def main():
         v = ck.get("val", {})
         print(f"{name}: step {ck.get('step')}, val nrmse {v.get('nrmse', float('nan')):.4f}, "
               f"psnr {v.get('psnr', float('nan')):.2f}  ({net.extra_repr()})", flush=True)
+
+    if a.idx:
+        idx = a.idx
+    elif a.spread:
+        name, net = nets[-1]
+        errs = []
+        for k in range(len(val)):
+            s = {key: t.to(dev) for key, t in val[k].items()}
+            with torch.no_grad():
+                errs.append(nrmse(net(s["w"], s["xa"], s["wa"], mask=s["om"]), s["gt"],
+                                  s["om"].float()))
+        order = np.argsort(errs)
+        n = min(a.spread, len(val))
+        idx = [int(order[round(j * (len(val) - 1) / max(n - 1, 1))]) for j in range(n)]
+        q = np.percentile(errs, [0, 10, 50, 90, 100])
+        print(f"{name} NRMSE over all {len(val)} val slices: min {q[0]:.3f}  p10 {q[1]:.3f}  "
+              f"median {q[2]:.3f}  p90 {q[3]:.3f}  max {q[4]:.3f}; shown (best -> worst): "
+              + ", ".join(f"{k} ({errs[k]:.3f})" for k in idx), flush=True)
+    else:
+        idx = sorted(random.Random(a.seed).sample(range(len(val)), min(a.n, len(val))))
 
     SHORT = {"affine part": "aff", "one sample": "1 sample"}
     cols = ["guide", "x_acs", "zero-filled", "ratio"]
@@ -96,7 +123,7 @@ def main():
     ep = next((float(n_.eps) for _, n_ in nets if hasattr(n_, "arch")), 0.01)
     cols.append("target")
     nc, nr = len(cols), 2 * len(idx)
-    fig, ax = plt.subplots(nr, nc, figsize=(1.9 * nc, 2.25 * nr), squeeze=False)
+    fig, ax = plt.subplots(nr, nc, figsize=(a.size * nc, a.size * 1.18 * nr), squeeze=False)
     tot = {c: [] for c in cols if c not in ("guide", "target")}
     for i, k in enumerate(idx):
         s = {key: t.to(dev) for key, t in val[k].items()}
@@ -142,7 +169,7 @@ def main():
     fig.suptitle("ACS-calibrated contrast transfer: val slices (under each: complex NRMSE in the "
                  "anatomy)", fontsize=10)
     fig.tight_layout()
-    fig.savefig(a.out, dpi=100)
+    fig.savefig(a.out, dpi=a.dpi)
     print(f"slices {idx}")
     print("mean NRMSE over the shown slices: "
           + "  ".join(f"{c} {np.mean(v):.3f}" for c, v in tot.items()))
