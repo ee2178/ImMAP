@@ -281,6 +281,11 @@ def build_model(cfg):
         from .ncsr_lpds import NCSRLPDSNet
         return NCSRLPDSNet(**params)
 
+    elif model_type in ("GuideSplit", "GuideSplitNet"):
+        # a shared latent with sparse contrast-specific residuals (notes/guide_split_objective.md)
+        from .guide_split import GuideSplitNet
+        return GuideSplitNet(**params)
+
     elif model_type in ("LGGS", "GuidedLPDSNet", "LGGSNet"):
         params = dict(params)
         if params.get("guide_window", 1) <= 1:

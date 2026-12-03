@@ -1,20 +1,41 @@
 """
 GuideSplit -- unrolled primal-dual reconstruction with a SHARED LATENT and sparse contrast-specific
-residuals (DRAFT, 2026-12-03; the objective, its derivation and the open design decisions are in
+residuals (2026-12-03; the objective, its derivation and the design decisions are in
 notes/guide_split_objective.md).
 
     min_{x, g, s}  1/2 ||E_t x - y_t||^2 (+ mu/2 ||E_g g - y_g||^2, joint recon)
                    + lam_t ||A_t x - K_t s||_1      the target's codes off the shared latent
                    + lam_g ||A_g g - K_g s||_1      the guide's codes off it: guide-only (fat)
-                   + lam_s ||s||_1                  R(s), L1 in this draft
+                   + R(s)                           a GUIDED GROUP THRESHOLD on the latent
 
-The guide is SPLIT implicitly: A_g g = K_g s + r_g, the residual r_g sparse. Only K_g s is shared
+The guide is SPLIT implicitly: A_g g = K_g s + r_g, the residual r_g sparse; only K_g s is shared
 with the target. NCSR-LPDS is the r_g = 0 case (s = A_g w); MC-VarNet's common / unique split of
 the reference is the idea, with L1 residuals instead of its squared coupling.
 
-One sweep is Chambolle-Pock on L u = (A_t x - K_t s, A_g g - K_g s, s), spelled as LPDSLayer
-spells it: a learned B ~ A^H and Kh ~ K^H (exact adjoints at init, untied after), steps that are
-per-channel polynomials in the noise level, and the dual prox of an L1 = clipping:
+K: A 1x1 ATTENTION (the user's 2026-12-03 choice). At each pixel the latent's own vector is the
+only key, competing against "nothing" (a softmax with a sink = a sigmoid gate):
+
+    K_c s = a_c (.) W_c (h_c (.) s),  a_c = sigmoid(rho_c (|k^H q| - |k|^2 / 2) / sqrt(Mh) + b_c)
+    q = W_q A_c c (the contrast's current code), k = W_k s (the latent)     (pidistance, NCSR's)
+
+so the shared part reaches a contrast only where that contrast's current codes and the latent
+agree; W_c is a learned 1x1 complex map latent -> codes. One gate per head (nheads groups of the
+M code channels). a is built from the sweep's incoming iterate and held fixed within the sweep,
+so K_c is linear there and its adjoint is exact in form: Kh_c z = conj(h_c) (.) Wh_c (a_c (.) z),
+Wh_c learned (W_c^H at init, untied after -- as LPDS's B and A). rho0 = 0 and b0 = 4: an untrained
+K is ~W (a ~ 0.98 everywhere), the NCSR end.
+
+R(s): LGGS's GUIDED GROUP THRESHOLD (models/guided_prox.py), on the latent's dual: s's group
+energies pooled over a self window (1x1, as LGGS) and a guide window (15x15) whose keys come from
+the guide projected into the latent, v = Wh_g A_g w. Its W's are shared by every layer (as LGGS).
+
+PER-SCAN CONTRAST CALIBRATION (`acs_cal`, optional): h_t = the RATIO-IMAGE GAIN of the guide onto
+the target fitted on this measurement's ACS band (models/contrast_transfer.py::local_gain on
+x_acs = E^H(c y), w_acs = E^H(c E w)), carried to the code grid, and h_eff = 1 + beta_l (h_t - 1)
+per layer (beta0 = 1). K_t then maps the latent through the scan's own PD -> PDFS gain. No trained
+transfer net; h_g = 1. Without acs_cal, h = 1.
+
+One sweep (Chambolle-Pock on L u = (A_t x - K_t s, A_g g - K_g s, s)):
 
     x+  = x - tau_x (E_t^H E_t x - y~_t + B_t z_t)
     g+  = g - tau_g (E_g^H E_g g - y~_g + B_g z_g)            joint only
@@ -22,27 +43,28 @@ per-channel polynomials in the noise level, and the dual prox of an L1 = clippin
     (x, g, s)_bar = over-relaxed by theta
     z_t+ = clip(z_t + A_t x_bar - K_t s_bar)
     z_g+ = clip(z_g + A_g g_bar - K_g s_bar)                  guided: g = w fixed
-    z_s+ = clip(z_s + s_bar)
+    z_s+ = GGT*(z_s + s_bar ; v)                              the guided group threshold's dual
 
-Cold start from the NCSR end: s = Kh_g A_g g (= A_g g at init: the whole guide starts shared),
-each dual the prox of its argument.
+Cold start from the NCSR end: s = Wh_g A_g g (= A_g g at init), each dual the prox of its argument.
 
-DRAFT SCOPE: one guide; R(s) = L1; K's 1x1; scalar-per-channel lam's; no gain field h. Joint
-recon takes (y_g, E_g) explicitly -- the training loop's wiring (the guide's operator from the
-side k-space, as JointLGGS) is not written yet. Not registered in models/__init__.py.
+Scope: one guide; joint recon takes (y_g, E_g) explicitly (the training loop's wiring -- the
+guide's operator from the side k-space, as JointLGGS -- is not written). The trainer's guided
+recon runs it as any guided net: forward(y, guide, E, sigma) -> (x_hat, state).
 """
 
 from __future__ import annotations
 
 import copy
+import math
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from models.base import batched_projection, project_conv, set_weight
 from models.components import Conv2d, ConvTranspose2d
-from models.guided_prox import as_guide_list
+from models.guided_prox import as_guide_list, build_guided_prox
 from models.lpds import gram
 from models.prox import Polynomial, build_prox
 from operators.identity import Identity
@@ -52,31 +74,82 @@ from preprocessing.kspace import _pad_complex, kspace_post_process, kspace_pre_p
 from solvers.eigen import power_method
 
 
+class Gate1x1(nn.Module):
+    """The 1x1 attention's weight a (B, nheads, h, w) in (0, 1): the latent's key against the
+    contrast's query at the same pixel, pidistance, against a sink (a sigmoid)."""
+
+    def __init__(self, M, Ms, Mh=32, nheads=1, rho0=0.0, bias0=4.0):
+        super().__init__()
+        self.nheads, self.Mh = int(nheads), int(Mh)
+        self.Wq = Conv2d(M, self.nheads * self.Mh, 1, bias=False, complex=True)
+        self.Wk = Conv2d(Ms, self.nheads * self.Mh, 1, bias=False, complex=True)
+        with torch.no_grad():                    # W_q = W_k on matched channels at init
+            w = torch.randn(self.nheads * self.Mh, max(M, Ms), dtype=torch.complex64)
+            w = w / math.sqrt(max(M, Ms))
+            set_weight(self.Wq, w[:, :M, None, None])
+            set_weight(self.Wk, w[:, :Ms, None, None])
+        self.rho = nn.Parameter(torch.full((self.nheads,), float(rho0)))
+        self.bias = nn.Parameter(torch.full((self.nheads,), float(bias0)))
+
+    def forward(self, code, s):
+        B, _, h, w = s.shape
+        q = self.Wq(code).view(B, self.nheads, self.Mh, h, w)
+        k = self.Wk(s).view(B, self.nheads, self.Mh, h, w)
+        sim = (k.conj() * q).sum(2).abs() - 0.5 * k.abs().pow(2).sum(2)
+        sim = sim / math.sqrt(self.Mh)
+        return torch.sigmoid(self.rho.view(1, -1, 1, 1) * sim + self.bias.view(1, -1, 1, 1))
+
+
+def _heads(a, z):
+    """a (B, nheads, h, w) over z's channels in nheads equal groups."""
+    nh = a.shape[1]
+    if nh == 1:
+        return a * z
+    B, M, h, w = z.shape
+    return (a.unsqueeze(2) * z.view(B, nh, M // nh, h, w)).view(B, M, h, w)
+
+
 class GuideSplitLayer(nn.Module):
     """One primal-dual sweep of the guide-split objective (module docstring).
 
     state = (x, g, s, z_t, z_g, z_s): x, g images (B, 1, H, W); s (B, Ms, h, w) the shared latent
     on the code grid; z_t, z_g (B, M, h, w), z_s (B, Ms, h, w) the duals. `joint`: g is a primal
-    variable with its own data term; otherwise g is the given guide and never changes."""
+    variable with its own data term; otherwise g is the given guide and never changes.
+    `prox_kws`: the guided group threshold's (LGGS's: Mh, window, guide_window, sim_fun, dK, ...).
+    """
 
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
-                 lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0):
+                 lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
+                 k_Mh=32, k_heads=1, prox_kws=None):
         super().__init__()
         self.M, self.Ms = int(M), int(Ms or M)
         self.P, self.stride, self.joint = int(P), int(stride), bool(joint)
         M, Ms = self.M, self.Ms
+        if M % int(k_heads):
+            raise ValueError(f"M = {M} must divide into k_heads = {k_heads} gate groups")
+        pdeg = int(degrees if prox_degrees is None else prox_degrees)
         self.A_t = Conv2d(1, M, P, stride=stride, bias=False, complex=True)
         self.B_t = ConvTranspose2d(M, 1, P, stride=stride, bias=False, complex=True)
         self.A_g = Conv2d(1, M, P, stride=stride, bias=False, complex=True)
         self.B_g = (ConvTranspose2d(M, 1, P, stride=stride, bias=False, complex=True)
                     if self.joint else None)
-        # latent -> each contrast's codes, and their (untied) adjoints
-        self.K_t, self.K_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
-        self.Kh_t, self.Kh_g = (Conv2d(M, Ms, 1, bias=False, complex=True) for _ in range(2))
-        # dual proxes: clipping at the (noise-adaptive, per-channel) lam's
-        self.prox_t = build_prox(M, dual=True, tau0=lam_t0, degrees=degrees)
-        self.prox_g = build_prox(M, dual=True, tau0=lam_g0, degrees=degrees)
-        self.prox_s = build_prox(Ms, dual=True, tau0=lam_s0, degrees=degrees)
+        # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints, untied)
+        self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
+        self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True) for _ in range(2))
+        self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
+        self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
+        self.cal_beta = nn.Parameter(torch.ones(()))   # h_eff = 1 + beta (h - 1), with acs_cal
+        # dual proxes: clipping for the two residuals, the guided group threshold for R(s)
+        self.prox_t = build_prox(M, dual=True, tau0=lam_t0, degrees=pdeg)
+        self.prox_g = build_prox(M, dual=True, tau0=lam_g0, degrees=pdeg)
+        kws = dict(prox_kws or {})
+        Mh, window = kws.pop("Mh", 64), kws.pop("window", 1)
+        guide_window = kws.pop("guide_window", 15)
+        joint_softmax = kws.pop("joint_softmax", True)
+        kws.setdefault("tau0", lam_s0)
+        kws.setdefault("degrees", pdeg)
+        self.prox_s = build_guided_prox(Ms, Mh=Mh, window=window, guide_window=guide_window,
+                                        joint_softmax=joint_softmax, dual=True, **kws)
         self.tau_x = Polynomial(1, degrees=degrees, tau0=tau0)
         self.tau_g = Polynomial(1, degrees=degrees, tau0=tau0) if self.joint else None
         self.tau_s = Polynomial(Ms, degrees=degrees, tau0=tau_s0)
@@ -85,8 +158,8 @@ class GuideSplitLayer(nn.Module):
     # -- initialisation -----------------------------------------------------------------------
     @torch.no_grad()
     def init_filters(self, weight=None):
-        """A_t = A_g = one dictionary, B = A^H; K = I and Kh = I (Ms = M; else a truncated
-        identity): the net starts at the NCSR end, the whole guide shared."""
+        """A_t = A_g = one dictionary, B = A^H; W = I and Wh = I (Ms = M; else a truncated
+        identity): with the gates ~1 the net starts at the NCSR end, the whole guide shared."""
         if weight is None:
             weight = torch.randn(self.M, 1, self.P, self.P, dtype=torch.complex64)
         for A in (self.A_t, self.A_g):
@@ -95,10 +168,10 @@ class GuideSplitLayer(nn.Module):
             if B is not None:
                 set_weight(B, weight.conj())
         eye = torch.eye(self.M, self.Ms, dtype=torch.complex64)
-        for K in (self.K_t, self.K_g):
-            set_weight(K, eye[:, :, None, None])
-        for Kh in (self.Kh_t, self.Kh_g):
-            set_weight(Kh, eye.T.conj()[:, :, None, None])
+        for W in (self.W_t, self.W_g):
+            set_weight(W, eye[:, :, None, None])
+        for Wh in (self.Wh_t, self.Wh_g):
+            set_weight(Wh, eye.T.conj()[:, :, None, None])
         return weight
 
     @torch.no_grad()
@@ -122,18 +195,40 @@ class GuideSplitLayer(nn.Module):
             if t is not None:
                 t.project_(lo=0.0)
         self.theta.project_(lo=0.0, hi=1.0)
+        if hasattr(self.prox_s, "project_"):
+            self.prox_s.project_()
+
+    # -- the K maps ---------------------------------------------------------------------------
+    def _h(self, h):
+        return None if h is None else 1 + self.cal_beta * (h - 1)
+
+    def K(self, W, a, s, h=None):
+        return _heads(a, W(s if h is None else h * s))
+
+    def Kh(self, Wh, a, z, h=None):
+        out = Wh(_heads(a, z))
+        return out if h is None else h.conj() * out
+
+    def guide_latent(self, g):
+        """The guide in the latent, for R(s)'s guide window: v = Wh_g A_g g."""
+        return [self.Wh_g(self.A_g(g))]
 
     # -- forward ------------------------------------------------------------------------------
-    def cold_start(self, y_t, g, sigma=None):
+    def cold_start(self, y_t, g, sigma=None, h=None, cache=None):
         x = y_t
-        s = self.Kh_g(self.A_g(g))
-        z_t, _ = self.prox_t(self.A_t(x) - self.K_t(s), sigma, None)
-        z_g, _ = self.prox_g(self.A_g(g) - self.K_g(s), sigma, None)
-        z_s, _ = self.prox_s(s, sigma, None)
-        return x, g, s, z_t, z_g, z_s
+        s = self.Wh_g(self.A_g(g))
+        a_t, a_g = self.gate_t(self.A_t(x), s), self.gate_g(self.A_g(g), s)
+        he = self._h(h)
+        z_t, _ = self.prox_t(self.A_t(x) - self.K(self.W_t, a_t, s, he), sigma, None)
+        z_g, _ = self.prox_g(self.A_g(g) - self.K(self.W_g, a_g, s), sigma, None)
+        z_s, cache = self.prox_s(s, self.guide_latent(g), sigma, cache)
+        return (x, g, s, z_t, z_g, z_s), cache
 
-    def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None):
+    def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None):
         x, g, s, z_t, z_g, z_s = state
+        he = self._h(h)
+        a_t = self.gate_t(self.A_t(x), s)            # the 1x1 attention, fixed for this sweep
+        a_g = self.gate_g(self.A_g(g), s)
         tau_x, th = self.tau_x(sigma, ref=x), self.theta(sigma, ref=x)
         x_new = x - tau_x * (gram(E_t, x) - y_t + self.B_t(z_t))
         if self.joint:
@@ -142,39 +237,68 @@ class GuideSplitLayer(nn.Module):
             g_new = g - self.tau_g(sigma, ref=g) * (gram(E_g, g) - y_g + self.B_g(z_g))
         else:
             g_new = g
-        s_new = s - self.tau_s(sigma, ref=s) * (z_s - self.Kh_t(z_t) - self.Kh_g(z_g))
+        s_new = s - self.tau_s(sigma, ref=s) * (z_s - self.Kh(self.Wh_t, a_t, z_t, he)
+                                                - self.Kh(self.Wh_g, a_g, z_g))
         x_bar = x_new + th * (x_new - x)
         g_bar = g_new + th * (g_new - g) if self.joint else g
         s_bar = s_new + th * (s_new - s)
-        z_t, _ = self.prox_t(z_t + self.A_t(x_bar) - self.K_t(s_bar), sigma, None)
-        z_g, _ = self.prox_g(z_g + self.A_g(g_bar) - self.K_g(s_bar), sigma, None)
-        z_s, _ = self.prox_s(z_s + s_bar, sigma, None)
-        return x_new, g_new, s_new, z_t, z_g, z_s
+        z_t, _ = self.prox_t(z_t + self.A_t(x_bar) - self.K(self.W_t, a_t, s_bar, he), sigma, None)
+        z_g, _ = self.prox_g(z_g + self.A_g(g_bar) - self.K(self.W_g, a_g, s_bar), sigma, None)
+        z_s, cache = self.prox_s(z_s + s_bar, self.guide_latent(g_bar), sigma, cache)
+        return (x_new, g_new, s_new, z_t, z_g, z_s), cache
+
+
+def tie_latent_prox_(layers):
+    """R(s)'s W_theta, W_phi, W_alpha, W_beta, gamma shared by every layer (as LGGS's)."""
+    src = layers[0].prox_s.prox
+    if not getattr(src, "grouped", True):
+        return layers
+    for layer in layers[1:]:
+        dst = layer.prox_s.prox
+        dst.Wtheta, dst.Wphi, dst.Walpha, dst.Wbeta = src.Wtheta, src.Wphi, src.Walpha, src.Wbeta
+        dst.gamma = src.gamma
+        if getattr(src, "separate_guide_w", False):
+            dst.Wphi_g, dst.Walpha_g = src.Wphi_g, src.Walpha_g
+    return layers
 
 
 class GuideSplitNet(nn.Module):
-    """K untied GuideSplitLayer sweeps (DRAFT). forward(y, guide, E, sigma) -> (x_hat, state),
-    as NCSRLPDSNet; joint recon instead passes the guide's measurement (y_g, E_g) and gets the
-    guide's reconstruction back too: (x_hat, state, g_hat)."""
+    """K untied GuideSplitLayer sweeps. forward(y, guide, E, sigma) -> (x_hat, state), as
+    NCSRLPDSNet; joint recon instead passes the guide's measurement (y_g, E_g) and gets the guide's
+    reconstruction back too: (x_hat, state, g_hat).
+
+    acs_cal: None, or {"acs_lines": int | None, "center_frac": float | None, "sigma": px,
+    "eps": float} -- the per-scan PD -> PDFS gain h_t on the target's K (module docstring)."""
 
     guided = True
     guide_domain = "image"
 
-    def __init__(self, K=10, M=64, Ms=None, P=7, s=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
-                 lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, preproc="kspace",
-                 spectral_init=True):
+    def __init__(self, K=30, M=169, Ms=None, P=7, s=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
+                 lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
+                 k_Mh=32, k_heads=1, Mh=64, window=1, guide_window=15, joint_softmax=True,
+                 sim_fun="pidistance", dK=5, nheads=1, rho0=1.0, init_strategy="semi_orthogonal",
+                 attn_backend="gather", triton_materialize=False, qk_init="torch",
+                 preproc="kspace", spectral_init=True, acs_cal=None):
         super().__init__()
         if preproc not in ("kspace", "image"):
             raise ValueError(f"preproc must be 'kspace' or 'image', got {preproc!r}")
         self.K, self.joint, self.preproc, self.pad_stride = int(K), bool(joint), preproc, int(s)
+        self.acs_cal = None if acs_cal is None else dict(acs_cal)
+        prox_kws = dict(Mh=Mh, window=window, guide_window=guide_window,
+                        joint_softmax=joint_softmax, sim_fun=sim_fun, dK=dK, nheads=nheads,
+                        rho0=rho0, init_strategy=init_strategy, attn_backend=attn_backend,
+                        triton_materialize=triton_materialize, qk_init=qk_init)
         proto = GuideSplitLayer(M, Ms, P=P, stride=s, joint=joint, lam_t0=lam_t0, lam_g0=lam_g0,
                                 lam_s0=lam_s0, tau0=tau0, tau_s0=tau_s0, theta0=theta0,
-                                degrees=degrees)
+                                degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
+                                k_heads=k_heads, prox_kws=prox_kws)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
         self.layers = nn.ModuleList([proto] + [copy.deepcopy(proto) for _ in range(self.K - 1)])
+        tie_latent_prox_(self.layers)
 
+    # -- inputs -------------------------------------------------------------------------------
     def _pre(self, y, E):
         if E is None:
             E = Identity()
@@ -185,13 +309,7 @@ class GuideSplitNet(nn.Module):
         y_tilde, params = pre_process(x_adj, self.pad_stride)
         return y_tilde, E, params, (lambda x, p: post_process(x, list(p)))
 
-    def _prep_guide(self, guide, ref):
-        """One guide, mean-subtracted and padded onto y~'s grid (as NCSRLPDSNet)."""
-        gs = as_guide_list(guide)
-        if len(gs) != 1:
-            raise ValueError(f"GuideSplitNet (draft) takes one guide, got {len(gs)}")
-        w = gs[0].to(ref.dtype)
-        w = w - w.mean(dim=(-3, -2, -1), keepdim=True)
+    def _onto(self, w, ref):
         pad = calc_pad_2d(*w.shape[-2:], self.pad_stride)
         if any(pad):
             w = _pad_complex(w, pad)
@@ -200,7 +318,45 @@ class GuideSplitNet(nn.Module):
                              f"{tuple(ref.shape[-2:])}")
         return w
 
+    def _prep_guide(self, guide, ref):
+        """One guide, mean-subtracted and padded onto y~'s grid (as NCSRLPDSNet)."""
+        gs = as_guide_list(guide)
+        if len(gs) != 1:
+            raise ValueError(f"GuideSplitNet takes one guide, got {len(gs)}")
+        w = gs[0].to(ref.dtype)
+        return self._onto(w - w.mean(dim=(-3, -2, -1), keepdim=True), ref)
+
+    @torch.no_grad()
+    def _acs_gain(self, y, E, guide):
+        """h_t on E's image grid: local_gain(w_acs, x_acs) from this measurement's ACS band."""
+        from models.contrast_transfer import acs_images, local_gain
+        from physics.mask import resolve_acs_lines
+        w = as_guide_list(guide)[0]
+        lines = resolve_acs_lines(y.shape[-1], self.acs_cal.get("acs_lines"),
+                                  self.acs_cal.get("center_frac"))
+        xa, wa = acs_images(y, E, w, lines)
+        return local_gain(wa, xa, float(self.acs_cal.get("sigma", 8.0)),
+                          float(self.acs_cal.get("eps", 0.01)))
+
+    def _to_code_grid(self, h, ref):
+        """h on y~'s grid (padded with 1: no gain change outside), averaged onto the code grid."""
+        pad = calc_pad_2d(*h.shape[-2:], self.pad_stride)
+        if any(pad):
+            h = _pad_complex(h - 1, pad, mode="constant") + 1
+        if h.shape[-2:] != ref.shape[-2:]:
+            raise ValueError(f"gain grid {tuple(h.shape[-2:])} != {tuple(ref.shape[-2:])}")
+        st = self.pad_stride
+        return torch.complex(F.avg_pool2d(h.real, st), F.avg_pool2d(h.imag, st)) if st > 1 else h
+
+    # -- forward ------------------------------------------------------------------------------
     def forward(self, y, guide=None, E=None, sigma=None, y_g=None, E_g=None, state=None):
+        if E is None:
+            E = Identity()
+        h_img = None
+        if self.acs_cal is not None:
+            if self.joint:
+                raise NotImplementedError("acs_cal with joint recon: the guide is not given")
+            h_img = self._acs_gain(y, E, guide)           # before preprocessing replaces E
         y_t, E_t, params, post = self._pre(y, E)
         if self.joint:
             if y_g is None:
@@ -211,10 +367,12 @@ class GuideSplitNet(nn.Module):
             if guide is None:
                 raise ValueError("a guided GuideSplitNet needs the guide image")
             yg_t, g0 = None, self._prep_guide(guide, y_t)
+        h = None if h_img is None else self._to_code_grid(h_img.to(y_t.dtype), y_t)
+        cache = {}
         if state is None:
-            state = self.layers[0].cold_start(y_t, g0, sigma)
+            state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache)
         for layer in self.layers:
-            state = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g)
+            state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache)
         x_hat = post(state[0], params)
         if self.joint:
             return x_hat, state, post_g(state[1], params_g)
@@ -229,5 +387,5 @@ class GuideSplitNet(nn.Module):
     def extra_repr(self):
         n = sum(p.numel() for p in self.parameters())
         L = self.layers[0]
-        return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, preproc={self.preproc}, "
-                f"params={n}")
+        return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
+                f"acs_cal={self.acs_cal is not None}, params={n}")

@@ -444,6 +444,28 @@ ACS_TRANSFER_NETS = {
 }
 MODELS["ncsr_lpds_act"] = dict(MODELS["ncsr_lpds"], acs_transfer="act_base")
 
+# GUIDE-SPLIT (2026-12-03; models/guide_split.py, notes/guide_split_objective.md): x's codes and
+# the guide's codes both explained by a shared latent s plus sparse residuals,
+#   lam_t ||A_t x - K_t s||_1 + lam_g ||A_g w - K_g s||_1 + R(s).
+# LPDSNet's depth, dictionary, steps and thresholds (K 30, M = Ms 169, P 7, s 2, lam 1e-3, tau .5,
+# theta 0); lam_g starts 10x lam_t (lean on the guide first). K_t, K_g: a 1x1 attention (a
+# per-pixel, per-head sigmoid gate between the contrast's code and the latent, on a learned 1x1
+# map); R(s): LGGS's guided group threshold on the latent, its guide window over the guide
+# projected into the latent, its W's tied across layers -- LGGS's attention settings.
+# "_cal": K_t also carries the scan's own PD -> PDFS ratio gain fitted on the ACS (local_gain,
+# sigma 2 / eps 0.01 as the ratio transfer of scripts/acs_transfer.py step 0). Launch by name.
+GUIDE_SPLIT_PARAMS = dict(K=30, M=169, Ms=169, P=7, s=2, lam_t0=1e-3, lam_g0=1e-2, lam_s0=1e-3,
+                          tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=1,
+                          k_Mh=32, k_heads=1, Mh=64, window=1, guide_window=15,
+                          joint_softmax=True, sim_fun="pidistance", dK=5, nheads=1,
+                          init_strategy="semi_orthogonal", attn_backend="triton",
+                          triton_materialize=True, qk_init="torch", preproc="kspace")
+GUIDE_SPLIT_CAL = dict(sigma=2.0, eps=0.01)
+MODELS["guide_split"] = dict(task="recon", guided=True, grid_base="mggrouplpds", pad_multiple=2,
+                             model=dict(type="GuideSplit", params=GUIDE_SPLIT_PARAMS),
+                             speed=dict(training=dict(complex_conv="planar")))
+MODELS["guide_split_cal"] = dict(MODELS["guide_split"], acs_cal=GUIDE_SPLIT_CAL)
+
 # Depth sweep for TGVN under the reduced budget: width held at E2E-VarNet's (chans 18,
 # sens_chans 8 -- the grid's varnet cell), cascades cut. Per forward at knee R8 with a
 # fully-sampled guide, one cascade costs ~64 GFLOP (two 18-chan U-Nets + the CG trust projector),
@@ -921,6 +943,10 @@ def make_config(r, model, g, grid):
             "ckpt": f"trained_nets/guided_recon/{ANATOMY}/{run_tag()}/{act}/net_bestval.ckpt",
             "params": dict(ACS_TRANSFER_NETS[act]),
             "acs_lines": mri.get("acs_lines"), "center_frac": mri.get("center_frac")}
+    if spec.get("acs_cal"):
+        # the per-scan ACS gain on the target's K (GuideSplitNet acs_cal): the ACS as cfg["mri"]
+        cfg["model"]["params"]["acs_cal"] = dict(
+            spec["acs_cal"], acs_lines=mri.get("acs_lines"), center_frac=mri.get("center_frac"))
     if TRAIN_RECIPE == "sljiva":
         cfg["optimizer"] = dict(cfg["optimizer"], params=dict(
             cfg["optimizer"]["params"], lr=SLJIVA_RECIPE["lr"]))

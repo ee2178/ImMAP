@@ -156,3 +156,32 @@ in the guided case) and four 1×1 latent maps. Memory: two more code-sized duals
 10. **Which cell first.** Guided recon, NCSR-LPDS's knee R8 g1 `_supp` cell and recipe, against
     NCSR-LPDS and NCSR-LPDS + act_base second guide (job 30483522). Joint recon only after that
     comparison.
+
+## Decisions taken for the first cells (2026-12-03)
+
+Cells `guide_split` and `guide_split_cal` (scripts/make_guided_recon_configs.py), knee R8, one
+fully sampled guide, s4_noise-vlow_supp.
+
+- **Hyperparameters from LPDSNet**: K 30, M = M_s 169 (decision 1: no bottleneck, so the start is
+  the NCSR end), P 7, s 2, λ_t = λ_s = 1e-3, λ_g = 1e-2, τ 0.5, θ 0. The recipe is the grid's
+  (Adam 5e-4, cosine, clip 0.05). Steps are constant (degrees 0), thresholds are
+  noise-adaptive (prox_degrees 1), as in LGGS and NCSR-LPDS.
+- **K = a 1×1 attention** (decision 2):
+  - K_c s = a_c ⊙ W_c(h_c ⊙ s), with W_c a learned 1×1 complex map.
+  - The gate is a_c = σ(ρ(|kᴴq| − ½|k|²)/√M_h + b), where q comes from the contrast's current
+    code and k from the latent at the same pixel. It is a softmax over {the latent, a sink}.
+  - There is one gate per head (k_heads 1), with M_h 32.
+  - The gate is computed once per sweep and held fixed within it, so K is linear there. The
+    adjoint is Kh = conj(h) ⊙ Wh(a ⊙ ·), with Wh untied after init.
+  - ρ0 = 0 and b0 = 4 give a ≈ 0.98 at init.
+- **R(s) = LGGS's guided group threshold on the latent** (decision 3):
+  - self window 1, guide window 15, M_h 64, dK 5, pidistance, joint softmax;
+  - the guide keys are v = Wh_g A_g w (the guide projected into the latent);
+  - its W's are tied across layers, as in LGGS.
+- **h** (decision 5), in `_cal` only:
+  - It is the ratio-image gain `local_gain(w_acs, x_acs, σ 2, ε 0.01)` from this scan's ACS,
+    estimated once per forward and avg-pooled onto the code grid.
+  - Per layer, h_eff = 1 + β_l(h − 1), with β0 = 1.
+  - There is no smoothness penalty; it is not a primal variable. h_g = 1.
+- **Speed**: the planar complex conv only. LGGS's planar_state and guided_compile are written for
+  LGGSNet / NCSR-LPDS and don't apply here. Timing against LGGS: scripts/bench_guide_split.py.
