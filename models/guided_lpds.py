@@ -70,7 +70,7 @@ import torch.nn.functional as F
 
 from models.guided_prox import (GuidedGroupThreshold, ProjectedGuide,
                                 as_guide_list, build_guided_prox)
-from models.base import batched_projection, project_conv
+from models.base import batched_projection, project_conv, set_weight
 from models import compile_glue
 from models.components import to_complex, to_planar
 from models.lpds import LPDSLayer, _per_channel, gram
@@ -168,7 +168,8 @@ class GuidedLPDSLayer(LPDSLayer):
 
     def __init__(self, C, M, P=7, stride=1, lam0=1e-2, tau0=1e-1, theta0=1e-1,
                  degrees=0, is_complex=True, window=1, guide_window=None,
-                 joint_softmax=True, Mh=None, prox_kws=None, separate_guide_conv=False):
+                 joint_softmax=True, Mh=None, prox_kws=None, separate_guide_conv=False,
+                 zero_mean_analysis=False):
         # Build the plain layer first (convs, tau, theta, and a prox we replace)
         # so the analysis/synthesis construction and init stay in one place.
         super().__init__(C, M, P=P, stride=stride, lam0=lam0, tau0=tau0,
@@ -187,6 +188,22 @@ class GuidedLPDSLayer(LPDSLayer):
         # once A is initialised (make_guided_lpds_layer), as a copy of it.
         self.separate_guide_conv = bool(separate_guide_conv)
         self.guide_analysis = None
+        # zero_mean_analysis (the DualCDL repo's a_moments=0, 2026-12-03): every analysis filter
+        # (A, and A_g) has zero mean over its taps -- set at init (make_guided_lpds_layer, after the
+        # spectral scaling, so B = A^H of the unconstrained draw, as theirs) and kept by project_().
+        # The synthesis is left free.
+        self.zero_mean_analysis = bool(zero_mean_analysis)
+
+    @torch.no_grad()
+    def zero_mean_analysis_(self):
+        """Project A (and A_g) onto zero-mean filters, with zero_mean_analysis; else nothing."""
+        if not self.zero_mean_analysis:
+            return self
+        for conv in (self.analysis, self.guide_analysis):
+            if conv is not None:
+                W = conv.weight
+                set_weight(conv, W - W.mean(dim=(-2, -1), keepdim=True))
+        return self
 
     @torch.no_grad()
     def separate_guide_conv_(self):
@@ -202,6 +219,7 @@ class GuidedLPDSLayer(LPDSLayer):
 
     @torch.no_grad()
     def project_(self):
+        self.zero_mean_analysis_()                           # before the unit ball (scaling keeps it)
         super().project_()
         if self.guide_analysis is not None:
             project_conv(self.guide_analysis)                # the unit ball, as A
@@ -328,6 +346,7 @@ def make_guided_lpds_layer(C, M, spectral_init=True, **kws):
     layer.init_filters()
     if spectral_init:
         layer.spectral_normalize()
+    layer.zero_mean_analysis_()                              # DualCDL's init: A zero-mean, B free
     return layer.separate_guide_conv_()
 
 
@@ -425,7 +444,8 @@ class LGGSNet(nn.Module):
                  similarity_scale="learned", prox_degrees=None, guide_transfer=None,
                  separate_guide_w=False, separate_guide_conv=False, trust_codes=False,
                  trust_delta0=0.1, trust_cg_iters=5, trust_cg_iters0=10, guided=True,
-                 qk_init="randn", guide_key="pixel", guide_key_width=None, anchor=0.0):
+                 qk_init="randn", guide_key="pixel", guide_key_width=None, anchor=0.0,
+                 complex_proj=False, zero_mean_analysis=False):
         """W_theta, W_phi, W_alpha, W_beta and gamma are ONE set shared by the K layers (as in
         Sljiva's LGGS runs, `share:` in config/guided_lpdsnet.yaml, and the paper, Sec. IV-A);
         eta, theta, A, B, tau and rho stay per layer. There is no untied variant. A checkpoint
@@ -452,6 +472,11 @@ class LGGSNet(nn.Module):
                              across layers like the other W's (models/guided_prox.py)
         separate_guide_conv  the guide's own analysis conv A_g per layer, v = A_g w (A stays
                              per layer as well), projected onto the unit ball like A
+        complex_proj         W_theta, W_phi, W_alpha complex-linear (the DualCDL repo's cproj;
+                             imaginary parts from 0, so an untrained net is the real-W one);
+                             W_beta stays real. A complex net with nheads 1
+        zero_mean_analysis   every analysis filter zero-mean over its taps, at init and after every
+                             step (their a_moments 0); the synthesis free
         anchor               c in [0, 1]: the group norm floored at c |z| per atom, xi~ = max(xi,
                              c |z|), so the dual clip stays within tau / c (DualCDL's group.py;
                              0.25 there for the clip networks); 0, the default: off
@@ -525,7 +550,7 @@ class LGGSNet(nn.Module):
                         adj_blend=adj_blend, similarity_scale=similarity_scale,
                         separate_guide_w=separate_guide_w,
                         guide_key=guide_key, guide_key_width=guide_key_width,
-                        anchor=anchor,
+                        anchor=anchor, complex_proj=complex_proj,
                         # W_theta / W_phi init (models/prox.py QK_INITS): "randn" = Sljiva's;
                         # "torch" = nn.Conv2d's default, every run trained before 2026-11-25.
                         # With W_phi = W_theta at init the self branch scores its maximum (0) at
@@ -537,7 +562,8 @@ class LGGSNet(nn.Module):
         layer_kws = dict(P=P, stride=s, lam0=lam0, tau0=tau0, theta0=theta0,
                          degrees=degrees, is_complex=is_complex, window=window,
                          guide_window=guide_window, joint_softmax=joint_softmax,
-                         Mh=Mh, prox_kws=prox_kws, separate_guide_conv=separate_guide_conv)
+                         Mh=Mh, prox_kws=prox_kws, separate_guide_conv=separate_guide_conv,
+                         zero_mean_analysis=zero_mean_analysis)
 
         proto = make_guided_lpds_layer(C, M, spectral_init=spectral_init,
                                        **layer_kws)

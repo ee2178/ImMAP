@@ -185,6 +185,41 @@ class PixelConv(nn.Module):
         return F.conv_transpose2d(x, w, groups=self.groups)
 
 
+class ComplexPixelConv(PixelConv):
+    """1x1 complex-LINEAR map W = W_r + i W_i on a complex code (the DualCDL repo's `cproj`, its
+    LGGS-style complex projections; 2026-12-03). `conv.weight` is W_r, `weight_imag` W_i, which
+    starts at ZERO, so an untrained ComplexPixelConv is the PixelConv with the same W_r:
+
+        W z = (W_r Re z - W_i Im z) + i (W_r Im z + W_i Re z)
+
+    Unlike PixelConv's real W it can rotate phase between channels. Complex and planar codes
+    (one conv each); a real code is refused. One group only (nheads 1). No transpose_apply: it
+    serves W_theta, W_phi, W_alpha, never W_beta (which stays real and non-negative)."""
+
+    def __init__(self, cin, cout, groups=1, bias=False):
+        if int(groups) != 1:
+            raise ValueError("a complex-linear 1x1 takes one group (nheads 1)")
+        super().__init__(cin, cout, groups=1, bias=bias)
+        self.weight_imag = nn.Parameter(torch.zeros_like(self.conv.weight))
+
+    def forward(self, x):
+        Wr, Wi = self.conv.weight, self.weight_imag
+        if torch.is_complex(x):
+            # all four real products from ONE conv: the halves on the batch axis, W_r and W_i on
+            # the output axis
+            B, n = x.shape[0], self.cout
+            o = F.conv2d(torch.cat([x.real, x.imag], 0), torch.cat([Wr, Wi], 0))
+            return torch.complex(o[:B, :n] - o[B:, n:], o[B:, :n] + o[:B, n:])
+        if self._planar(x, self.cin):
+            # the real block [[W_r, -W_i], [W_i, W_r]] on [re; im]: the planar output directly
+            Wb = torch.cat([torch.cat([Wr, -Wi], 1), torch.cat([Wi, Wr], 1)], 0)
+            return F.conv2d(x, Wb)
+        raise TypeError("a complex-linear 1x1 needs a complex (or planar) code, got a real one")
+
+    def transpose_apply(self, x):
+        raise NotImplementedError("ComplexPixelConv has no transpose: W_beta stays a PixelConv")
+
+
 # ===========================================================================
 #  Soft thresholding
 # ===========================================================================
@@ -397,7 +432,8 @@ class GroupThreshold(nn.Module):
                  rho_inv=True, sim_fun="distance", dK=1,
                  init_strategy="spectral_norm", subgrad_mode="rigorous",
                  attn_backend="gather", flex_block_size=128, flex_compile_mask=None,
-                 triton_block_m=64, eps=EPS, qk_init="randn", anchor=0.0, **_ignored):
+                 triton_block_m=64, eps=EPS, qk_init="randn", anchor=0.0, complex_proj=False,
+                 **_ignored):
         super().__init__()
         # anchor c > 0 (DualCDL's group.py, 2026-12-03): xi~ = max(xi, c |z|) per atom, so the group
         # clip keeps |prox*(z)| <= tau / c whatever the similarity does (it loses the elementwise
@@ -445,12 +481,19 @@ class GroupThreshold(nn.Module):
                     "sim_fun='distance'.")
 
         self.grouped = self.Mh is not None
+        # complex_proj (the DualCDL repo's cproj, 2026-12-03): W_theta, W_phi, W_alpha complex-
+        # LINEAR (ComplexPixelConv, imaginary parts from 0, so the untrained prox is the real one);
+        # W_beta stays real and non-negative. Complex codes, one head.
+        self.complex_proj = bool(complex_proj)
+        if self.complex_proj and not (self.grouped and int(nheads) == 1):
+            raise ValueError("complex_proj: a grouped prox (Mh set) with nheads 1")
         if self.grouped:
             assert M % nheads == 0 and self.Mh % nheads == 0, \
                 "M and Mh must both be divisible by nheads"
-            self.Wtheta = PixelConv(M, self.Mh, groups=nheads)
-            self.Wphi = PixelConv(M, self.Mh, groups=nheads)
-            self.Walpha = PixelConv(M, self.Mh, groups=nheads)
+            proj = ComplexPixelConv if self.complex_proj else PixelConv
+            self.Wtheta = proj(M, self.Mh, groups=nheads)
+            self.Wphi = proj(M, self.Mh, groups=nheads)
+            self.Walpha = proj(M, self.Mh, groups=nheads)
             # W_beta maps Mh -> M but is STORED with W_alpha's (M -> Mh) shape
             # and applied transposed, exactly as Lux's
             # `ConvTranspose((1,1), Mh=>M; groups=h)` does.  Same shape is what

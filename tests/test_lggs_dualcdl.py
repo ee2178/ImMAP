@@ -61,6 +61,91 @@ def test_guided_prox_anchor():
     assert torch.allclose(_planar(out), outp, atol=1e-4)
 
 
+def test_complex_pixel_conv():
+    """W_i = 0 is PixelConv; otherwise (W_r + i W_i) z on complex and planar codes alike, and
+    equivariant to a common phase (complex-linear)."""
+    from models.prox import ComplexPixelConv, PixelConv
+    torch.manual_seed(0)
+    c, r = ComplexPixelConv(6, 4), PixelConv(6, 4)
+    r.conv.weight.data.copy_(c.conv.weight.data)
+    z = _rand(2, 6, 5, 7)
+    assert torch.allclose(c(z), r(z), atol=1e-6)
+    with torch.no_grad():
+        c.weight_imag.normal_()
+    W = torch.complex(c.conv.weight[:, :, 0, 0], c.weight_imag[:, :, 0, 0])
+    ref = torch.einsum("om,bmhw->bohw", W, z)
+    assert torch.allclose(c(z), ref, atol=1e-5)
+    assert torch.allclose(c(_planar(z)), _planar(ref), atol=1e-5)
+    ph = torch.tensor(complex(0.6, 0.8), dtype=torch.complex64)
+    assert torch.allclose(c(ph * z), ph * c(z), atol=1e-5)
+    for bad in (lambda: ComplexPixelConv(6, 4, groups=2), lambda: c(z.real)):
+        try:
+            bad()
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError("must be refused")
+
+
+def _small_lggs(**extra):
+    from models.guided_lpds import LGGSNet
+    torch.manual_seed(0)
+    return LGGSNet(K=3, M=8, P=3, s=2, Mh=4, guide_window=3, attn_backend="gather", **extra)
+
+
+def test_complex_proj_starts_real_and_composes_with_the_guide():
+    """complex_proj: the untrained net is the real-W one (imaginary parts 0); with W_i != 0 the
+    fused guide projection (ProjectedGuide) equals the latent path W (A w)."""
+    from models.guided_prox import ProjectedGuide
+    from models.prox import ComplexPixelConv
+    maps = _rand(1, 3, H, W, seed=5)
+    maps = maps / maps.abs().pow(2).sum(1, keepdim=True).sqrt()
+    E = Mask(torch.ones(1, 1, H, W)) @ FFT2D() @ Sense(maps)
+    xt, guide = _rand(1, 1, H, W, seed=2), _rand(1, 1, H, W, seed=3)
+    y = E(xt)
+
+    def out(net):
+        return net(y, guide=guide, E=E, sigma=torch.tensor(0.0))[0]
+    real, cplx = _small_lggs(qk_init="torch"), _small_lggs(qk_init="torch", complex_proj=True)
+    assert torch.allclose(out(cplx), out(real), atol=1e-6)
+    pr = cplx.layers[0].prox.prox
+    assert all(isinstance(getattr(pr, n), ComplexPixelConv) for n in ("Wtheta", "Wphi", "Walpha"))
+    assert not isinstance(pr.Wbeta, ComplexPixelConv)
+    with torch.no_grad():
+        for n in ("Wtheta", "Wphi", "Walpha"):
+            getattr(pr, n).weight_imag.normal_(0.0, 0.3)
+    layer = cplx.layers[1]
+    assert ProjectedGuide.supported(guide, layer.guide_A, pr)
+    for planar in (False, True):
+        g = ProjectedGuide(guide, layer.guide_A, pr, planar=planar)
+        v = layer.guide_A(guide)
+        v = _planar(v) if planar else v
+        assert torch.allclose(g.phi, pr.guide_Wphi(v), atol=1e-4), planar
+        assert torch.allclose(g.alpha, pr.guide_Walpha(v), atol=1e-4), planar
+    o = out(cplx)
+    assert not torch.allclose(o, out(real), atol=1e-4)                  # W_i acts
+    o.abs().pow(2).sum().backward()
+    assert pr.Wtheta.weight_imag.grad is not None and pr.Wtheta.weight_imag.grad.abs().sum() > 0
+
+
+def test_zero_mean_analysis_at_init_and_after_a_step():
+    net = _small_lggs(zero_mean_analysis=True)
+    def means(conv):
+        return conv.weight.mean(dim=(-2, -1)).abs().max()
+    layer = net.layers[0]
+    assert float(means(layer.analysis)) < 1e-6                         # A zero-mean
+    assert float(means(layer.synthesis)) > 1e-3                         # B free
+    with torch.no_grad():                                               # a step off the constraint
+        for l_ in net.layers:
+            w = l_.analysis.weight
+            from models.base import set_weight
+            set_weight(l_.analysis, w + 0.1)
+    net.project()
+    assert all(float(means(l_.analysis)) < 1e-6 for l_ in net.layers)
+    assert all(float(l_.analysis.weight.abs().pow(2).sum(dim=(1, 2, 3)).max()) <= 1 + 1e-5
+               for l_ in net.layers)                                    # and the unit ball
+
+
 def test_lggs_dualcdl_cell_and_its_inits():
     sys.path.insert(0, os.path.join(REPO, "scripts"))
     import make_guided_recon_configs as gen
@@ -68,7 +153,8 @@ def test_lggs_dualcdl_cell_and_its_inits():
     p = gen.MODELS["lggs_dualcdl"]["model"]["params"]
     assert p == dict(gen.LGGS_PARAMS, **gen.DUALCDL_LGGS)
     want = dict(guide_window=3, Mh=16, dK=1, adj_blend=False, qk_init="torch",
-                init_strategy="spectral_norm", theta0=1.0, anchor=0.25)
+                init_strategy="spectral_norm", theta0=1.0, anchor=0.25, complex_proj=True,
+                zero_mean_analysis=True)
     assert all(p[k] == v for k, v in want.items()), {k: p[k] for k in want}
     assert not p.get("separate_guide_w") and p["window"] == 1 and p["sim_fun"] == "pidistance"
     assert p["prox_degrees"] == gen.LGGS_PARAMS["prox_degrees"]       # our noise model, kept

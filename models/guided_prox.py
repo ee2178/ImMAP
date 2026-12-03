@@ -122,7 +122,7 @@ from models.circulant_triton import TritonAdjacency
 from models.circulant_window import WindowAdjacency
 from models import compile_glue
 from models.components import to_complex
-from models.prox import GroupThreshold, PixelConv, Polynomial
+from models.prox import ComplexPixelConv, GroupThreshold, PixelConv, Polynomial
 
 
 def merge_joint(outs, lses, nheads):
@@ -262,10 +262,13 @@ class ProjectedGuide:
             return False
         if a.conv_imag is not None and a.conv_imag.bias is not None:
             return False
-        if not all(isinstance(p, PixelConv) for p in (prox.guide_Walpha, prox.guide_Wphi)):
+        maps = (prox.guide_Walpha, prox.guide_Wphi)
+        if not all(isinstance(p, PixelConv) for p in maps):
             return False                       # a GuideKeyNet is not a 1x1: no pre-composition
-        if any(p.conv.bias is not None for p in (prox.guide_Walpha, prox.guide_Wphi)):
+        if any(p.conv.bias is not None for p in maps):
             return False
+        if any(isinstance(p, ComplexPixelConv) for p in maps) and not a.complex:
+            return False                       # complex-linear W on a real analysis: not composed
         return w.dim() == 4 and w.shape[1] == a.conv_real.in_channels
 
     def _project(self, pixes):
@@ -273,6 +276,9 @@ class ProjectedGuide:
         Wp = torch.cat([_pixel_matrix(p) for p in pixes], dim=0)             # (n Mh, M)
         wr = torch.einsum("hm,mcpq->hcpq", Wp, a.conv_real.weight)
         N = wr.shape[0]
+        # complex-linear maps (ComplexPixelConv, W = W_r + i W_i): (W_r + i W_i)(A_r + i A_i)
+        # = (W_r A_r - W_i A_i) + i (W_r A_i + W_i A_r); supported() guarantees a complex A
+        cplx_w = any(isinstance(p, ComplexPixelConv) for p in pixes)
 
         def conv(x, W):
             return F.conv2d(x, W, stride=a.stride, padding=a.padding)
@@ -281,6 +287,11 @@ class ProjectedGuide:
         n = N // len(pixes)
         if a.complex:
             wi = torch.einsum("hm,mcpq->hcpq", Wp, a.conv_imag.weight)
+            if cplx_w:
+                Wpi = torch.cat([p.weight_imag[:, :, 0, 0] if isinstance(p, ComplexPixelConv)
+                                 else torch.zeros_like(_pixel_matrix(p)) for p in pixes], dim=0)
+                wr = wr - torch.einsum("hm,mcpq->hcpq", Wpi, a.conv_imag.weight)
+                wi = wi + torch.einsum("hm,mcpq->hcpq", Wpi, a.conv_real.weight)
             if self.planar:
                 # ONE conv whose output is already planar, map by map -- rows [re_m; im_m] from
                 # the block weight [[wr, -wi], [wi, wr]] on [xr; xi] -- so nothing is sliced out
@@ -512,6 +523,8 @@ class GuidedGroupThreshold(GroupThreshold):
         self.separate_guide_w = bool(separate_guide_w) and self.grouped
         if guide_key not in GUIDE_KEYS:
             raise ValueError(f"guide_key must be one of {GUIDE_KEYS}, got {guide_key!r}")
+        if guide_key != "pixel" and self.complex_proj:
+            raise NotImplementedError("guide_key with complex_proj: GuideKeyNet is real-weighted")
         if guide_key != "pixel" and not self.separate_guide_w:
             raise ValueError(f"guide_key={guide_key!r} replaces the guide's OWN W_phi^g: it "
                              f"needs separate_guide_w=True and a grouped prox (Mh set)")
