@@ -29,13 +29,16 @@ from scripts import make_guided_recon_configs as gen         # noqa: E402
 def cell(name):
     """(model block, training speed flags) of a config cell. Suffixes: "+ckpt" checkpoints every
     layer (GuideSplitNet / NCSRLPDSNet checkpoint_layers); "+eager" drops the planar state and
-    the compiled glue (the planar complex conv only)."""
+    the compiled glue (the planar complex conv only); "+gdk" rebuilds GuideSplit's gates every dK
+    layers (gate_dK), its gate weights tied."""
     base, *opts = name.split("+")
-    ckpt, eager = "ckpt" in opts, "eager" in opts
+    ckpt, eager, gdk = "ckpt" in opts, "eager" in opts, "gdk" in opts
     spec = gen.MODELS[base]
     params = dict(spec["model"]["params"])
     if ckpt:
         params["checkpoint_layers"] = True
+    if gdk:
+        params["gate_dK"] = params.get("dK", 5)          # the gates on the adjacency's schedule
     speed = spec.get("speed") or {}
     params.update(speed.get("params") or {})
     if spec.get("acs_cal"):

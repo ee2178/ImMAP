@@ -178,6 +178,7 @@ def test_planar_compiled_matches_complex():
     gate heads and a low-rank latent; and joint."""
     cases = [(dict(SMALL, k_Mh=None, k_heads=2, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
              (dict(SMALL, Ms=4, k_Mh=None, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
+             (dict(SMALL, Ms=4, k_Mh=None, gate_dK=2), False),
              (dict(SMALL, Ms=6), True)]
     for kws, joint in cases:
         (o0, g0), (o1, g1) = (_run(kws, p, joint) for p in (False, True))
@@ -191,6 +192,33 @@ def test_planar_compiled_matches_complex():
         for n in set(g0) & set(g1):
             err = float((g0[n] - g1[n]).norm())
             assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, err, float(g0[n].norm()))
+
+
+def test_gate_refresh_every_dK():
+    """gate_dK: the gates are built on layers 0, 3 (counting the cold start as one), reused in
+    between; one gate module for the net; checkpointing still gives the same map."""
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y = E.forward(x_gt)
+    calls = []
+    res = []
+    for ck in (False, True):
+        torch.manual_seed(4)
+        net = GuideSplitNet(K=5, gate_dK=3, checkpoint_layers=ck, **dict(SMALL, k_Mh=None, Ms=4))
+        assert all(L.gate_t is net.layers[0].gate_t for L in net.layers)
+        if not ck:
+            net.layers[0].gate_t.register_forward_hook(lambda *a: calls.append(1))
+        x_hat, _ = net(y, guide=w, E=E)
+        (x_hat - x_gt).abs().pow(2).mean().backward()
+        res.append((x_hat.detach(), {n: p.grad.clone() for n, p in net.named_parameters()
+                                     if p.grad is not None}))
+    # cold start (n 0 -> 1), layers 0, 1 reuse (n 1, 2), layer 2 rebuilds (n 3), 3, 4 reuse
+    assert len(calls) == 2, len(calls)
+    (x0, g0), (x1, g1) = res
+    assert torch.allclose(x0, x1, atol=1e-6)
+    for n in g0:
+        assert torch.allclose(g0[n], g1[n], rtol=1e-4, atol=1e-7), n
+    assert "layers.0.gate_t.rho" in g0
 
 
 def test_joint_forward_backward():
