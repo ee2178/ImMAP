@@ -571,12 +571,34 @@ DUALCDL_LGGS = dict(guide_window=3, Mh=16, dK=1, adj_blend=False, qk_init="torch
                     zero_mean_analysis=True)
 MODELS["lggs_dualcdl"] = dict(MODELS["lggs"], model=dict(MODELS["lggs"]["model"], params=dict(
     LGGS_PARAMS, **DUALCDL_LGGS)))
+# GUIDE-SPLIT AT THE DUALCDL PRIOR SETTINGS (2026-12-04; the user: lggs_dualcdl's settings are the
+# new LGGS defaults, and the _cal variants perform worse, so none here). guide_split_ms32 with
+# DUALCDL_LGGS (lggs_dualcdl, above) on R(s), the guided group threshold on the latent: guide window
+# 3, Mh 16 (min(Mh, Ms)), dK 1 unblended, GroupCDL's W_alpha / W_beta init, anchor 0.25,
+# complex-linear W_theta / W_phi / W_alpha; theta0 1 (GuideSplit's one theta, over the image and the
+# latent alike); zero-mean A_t, A_g. The gates (Gate1x1, gate_dK 5) have no DualCDL counterpart and
+# stay as guide_split_ms32's.
+#     MODELS=guide_split_ms32_dualcdl SUPPORT_MASK=1 sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
+MODELS["guide_split_ms32_dualcdl"] = dict(MODELS["guide_split_ms32"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms32"]["model"]["params"],
+                                   **DUALCDL_LGGS)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
                                                    params=dict(MODELS["lggs_guide_w_qkrandn"]
                                                                ["model"]["params"],
                                                                guide_key=_kind)))
+# THE GUIDE KEY MAPS ON THE DUALCDL DEFAULTS (2026-12-04; replacing the lggs_gkey_* runs, which
+# were on the original LGGS): lggs_dualcdl plus the guide's own W's (separate_guide_w, which the
+# key maps need) and guide_key. Under complex_proj every key-net conv is complex-linear; at Mh 16 the
+# 3x3 is ~49k, the 3x3 x2 ~58k, and the UNet at width 16 (complex) ~0.2M.
+#     MODELS="lggs_dualcdl_gkey_conv3 lggs_dualcdl_gkey_conv3x2 lggs_dualcdl_gkey_unet" SUPPORT_MASK=1 \
+#         sbatch --array=0-2 --export=ALL bigpurple/guided_recon_knee.sbatch
+for _kind in ("conv3", "conv3x2", "unet"):
+    MODELS[f"lggs_dualcdl_gkey_{_kind}"] = dict(
+        MODELS["lggs_dualcdl"], model=dict(MODELS["lggs_dualcdl"]["model"], params=dict(
+            MODELS["lggs_dualcdl"]["model"]["params"], separate_guide_w=True, guide_key=_kind,
+            **({"guide_key_width": 16} if _kind == "unet" else {}))))
 for _base in ("lpdsnet", "tgvn_c6", "lggs_guide_w"):
     MODELS[f"{_base}_ssdu"] = dict(
         MODELS[_base], training=dict(MODELS[_base].get("training") or {}, **SSDU_TRAINING))

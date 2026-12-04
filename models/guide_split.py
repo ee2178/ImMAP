@@ -204,8 +204,12 @@ class GuideSplitLayer(nn.Module):
 
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
-                 k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None):
+                 k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False):
         super().__init__()
+        # zero_mean_analysis (the DualCDL repo's a_moments 0, as LGGSNet's): A_t and A_g zero-mean
+        # over their taps, at init (GuideSplitNet, after the spectral scaling) and in project_();
+        # the synthesis free
+        self.zero_mean_analysis = bool(zero_mean_analysis)
         # gate_dK: the gates are rebuilt every gate_dK layers and reused in between (as LGGS's
         # adjacency every dK); None: every layer
         self.gate_dK = None if gate_dK is None else int(gate_dK)
@@ -284,7 +288,17 @@ class GuideSplitLayer(nn.Module):
         return L
 
     @torch.no_grad()
+    def zero_mean_analysis_(self):
+        """Project A_t and A_g onto zero-mean filters, with zero_mean_analysis; else nothing."""
+        if self.zero_mean_analysis:
+            for A in (self.A_t, self.A_g):
+                W = A.weight
+                set_weight(A, W - W.mean(dim=(-2, -1), keepdim=True))
+        return self
+
+    @torch.no_grad()
     def project_(self):
+        self.zero_mean_analysis_()                   # before the unit ball (scaling keeps it)
         for m in (self.A_t, self.B_t, self.A_g, self.B_g):
             if m is not None:
                 project_conv(m)
@@ -431,7 +445,8 @@ class GuideSplitNet(nn.Module):
                  sim_fun="pidistance", dK=5, nheads=1, rho0=1.0, init_strategy="semi_orthogonal",
                  attn_backend="gather", triton_materialize=False, qk_init="torch",
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
-                 gate_dK=None):
+                 gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
+                 zero_mean_analysis=False):
         super().__init__()
         self.checkpoint_layers = bool(checkpoint_layers)
         if preproc not in ("kspace", "image"):
@@ -441,14 +456,20 @@ class GuideSplitNet(nn.Module):
         prox_kws = dict(Mh=Mh, window=window, guide_window=guide_window,
                         joint_softmax=joint_softmax, sim_fun=sim_fun, dK=dK, nheads=nheads,
                         rho0=rho0, init_strategy=init_strategy, attn_backend=attn_backend,
-                        triton_materialize=triton_materialize, qk_init=qk_init)
+                        triton_materialize=triton_materialize, qk_init=qk_init,
+                        # the DualCDL repo's prior settings for R(s) (lggs_dualcdl's): the anchor
+                        # on its dual clip, complex-linear W_theta / W_phi / W_alpha, and the
+                        # adjacency formed afresh at every refresh
+                        anchor=anchor, complex_proj=complex_proj, adj_blend=adj_blend)
         proto = GuideSplitLayer(M, Ms, P=P, stride=s, joint=joint, lam_t0=lam_t0, lam_g0=lam_g0,
                                 lam_s0=lam_s0, tau0=tau0, tau_s0=tau_s0, theta0=theta0,
                                 degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
-                                k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK)
+                                k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
+                                zero_mean_analysis=zero_mean_analysis)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
+        proto.zero_mean_analysis_()                  # DualCDL's init: A zero-mean, B free
         self.layers = nn.ModuleList([proto] + [copy.deepcopy(proto) for _ in range(self.K - 1)])
         tie_latent_prox_(self.layers)
         if gate_dK is not None:

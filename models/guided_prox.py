@@ -360,6 +360,38 @@ def _real_apply(f, x):
     return torch.complex(o[:B], o[B:])
 
 
+class _CConv(nn.Module):
+    """A complex-LINEAR k x k conv, (W_r + i W_i) * z, one group: the key nets' conv when the base
+    W_phi^g is complex-linear (ComplexPixelConv, complex_proj). `real` and `imag` are nn.Conv2d's
+    holding W_r and W_i; both start at torch's init scaled by 1 / sqrt(2), so E|W|^2 is a real
+    conv's."""
+
+    def __init__(self, cin, cout, k):
+        super().__init__()
+        self.real = nn.Conv2d(cin, cout, k, padding=k // 2, bias=False)
+        self.imag = nn.Conv2d(cin, cout, k, padding=k // 2, bias=False)
+        with torch.no_grad():
+            self.real.weight.mul_(2 ** -0.5)
+            self.imag.weight.mul_(2 ** -0.5)
+
+    def forward(self, z):
+        B, n = z.shape[0], self.real.out_channels
+        o = F.conv2d(torch.cat([z.real, z.imag], 0),
+                     torch.cat([self.real.weight, self.imag.weight], 0), padding=self.real.padding)
+        return torch.complex(o[:B, :n] - o[B:, n:], o[B:, :n] + o[:B, n:])
+
+
+def _apply(conv, z):
+    """A key-net conv on a complex z: complex-linear (_CConv) or real-weighted (nn.Conv2d)."""
+    return conv(z) if isinstance(conv, _CConv) else _real_apply(conv, z)
+
+
+@torch.no_grad()
+def _zero_(conv):
+    for c in ((conv.real, conv.imag) if isinstance(conv, _CConv) else (conv,)):
+        c.weight.zero_()
+
+
 class _ComplexThreshold(nn.Module):
     """sgn(z) relu(|z| - t): the complex soft threshold, one learned t per channel (init 0, the
     identity). Equivariant to a global phase, unlike a ReLU on Re / Im, so the guide keys still
@@ -378,12 +410,12 @@ class _KeyUNet(nn.Module):
     """A small complex UNet, cin -> cout codes: 3x3 convs with real weights, the complex soft
     threshold between them, average-pool down / bilinear up. `widths` per level."""
 
-    def __init__(self, cin, cout, widths=(32, 64, 96)):
+    def __init__(self, cin, cout, widths=(32, 64, 96), complex_w=False):
         super().__init__()
         ws = [int(w) for w in widths]
 
         def conv(a, b, k=3):
-            return nn.Conv2d(a, b, k, padding=k // 2, bias=False)
+            return _CConv(a, b, k) if complex_w else nn.Conv2d(a, b, k, padding=k // 2, bias=False)
         self.down = nn.ModuleList()
         self.dthr = nn.ModuleList()
         for i, w in enumerate(ws):
@@ -406,15 +438,15 @@ class _KeyUNet(nn.Module):
         for i, ((c1, c2), (t1, t2)) in enumerate(zip(self.down, self.dthr)):
             if i:
                 z = _real_apply(lambda t: F.avg_pool2d(t, 2), z)
-            z = t2(_real_apply(c2, t1(_real_apply(c1, z))))
+            z = t2(_apply(c2, t1(_apply(c1, z))))
             skips.append(z)
         for i in reversed(range(len(self.up))):
             s = skips[i]
             z = _real_apply(lambda t: F.interpolate(t, size=s.shape[-2:], mode="bilinear",
                                                     align_corners=False), z)
             (c1, c2), (t1, t2) = self.up[i], self.uthr[i]
-            z = t2(_real_apply(c2, t1(_real_apply(c1, torch.cat([s, z], dim=1)))))
-        return _real_apply(self.head, z)[..., :H, :W]
+            z = t2(_apply(c2, t1(_apply(c1, torch.cat([s, z], dim=1)))))
+        return _apply(self.head, z)[..., :H, :W]
 
 
 class GuideKeyNet(nn.Module):
@@ -431,50 +463,58 @@ class GuideKeyNet(nn.Module):
     Real weights on complex codes (PixelConv's convention); the soft threshold is phase-
     equivariant (_ComplexThreshold). Takes and returns a complex latent or the planar state
     ([re; im] on the channel axis), as PixelConv does. Not a linear map, so ProjectedGuide's
-    pre-composition with the analysis conv is off for it (the latent is formed instead)."""
+    pre-composition with the analysis conv is off for it (the latent is formed instead).
+
+    A complex-linear base (ComplexPixelConv, complex_proj; 2026-12-04) makes every conv complex-
+    linear too (_CConv): the linear path copies W_r and W_i, the branches' last convs start at zero
+    in both parts, so the start is still exact."""
 
     def __init__(self, base, kind, width=None):
         super().__init__()
         if kind not in GUIDE_KEYS[1:]:
             raise ValueError(f"guide_key must be one of {GUIDE_KEYS}, got {kind!r}")
         self.kind, self.cin, self.cout = kind, base.cin, base.cout
+        self.complex_w = isinstance(base, ComplexPixelConv)
+        cw = self.complex_w
         w0 = base.weight.detach()                                     # (cout, cin / g, 1, 1)
-        if kind == "conv3":
-            self.lin = nn.Conv2d(self.cin, self.cout, 3, padding=1, bias=False,
-                                 groups=base.groups)
-            with torch.no_grad():
-                self.lin.weight.zero_()
-                self.lin.weight[:, :, 1:2, 1:2].copy_(w0)
-            self.branch = None
-        else:
-            self.lin = nn.Conv2d(self.cin, self.cout, 1, bias=False, groups=base.groups)
-            with torch.no_grad():
-                self.lin.weight.copy_(w0)
-            if kind == "conv3x2":
-                h = int(width or self.cout)
-                self.branch = nn.ModuleList([nn.Conv2d(self.cin, h, 3, padding=1, bias=False),
-                                             _ComplexThreshold(h),
-                                             nn.Conv2d(h, self.cout, 3, padding=1, bias=False)])
-                last = self.branch[2]
-            else:
-                w = int(width or 32)
-                self.branch = _KeyUNet(self.cin, self.cout, (w, 2 * w, 3 * w))
-                last = self.branch.head
-            with torch.no_grad():
-                last.weight.zero_()
+        w0i = base.weight_imag.detach() if cw else None
+
+        def conv(a, b, k):
+            return _CConv(a, b, k) if cw else nn.Conv2d(a, b, k, padding=k // 2, bias=False,
+                                                        groups=base.groups if (a, b) == (
+                                                            self.cin, self.cout) else 1)
+        k_lin = 3 if kind == "conv3" else 1
+        self.lin = conv(self.cin, self.cout, k_lin)
+        c = k_lin // 2
+        with torch.no_grad():                    # the linear path starts as the 1x1 (its centre tap)
+            parts = ((self.lin.real, w0), (self.lin.imag, w0i)) if cw else ((self.lin, w0),)
+            for cv, w in parts:
+                cv.weight.zero_()
+                cv.weight[:, :, c:c + 1, c:c + 1].copy_(w)
+        self.branch = None
+        if kind == "conv3x2":
+            h = int(width or self.cout)
+            self.branch = nn.ModuleList([conv(self.cin, h, 3), _ComplexThreshold(h),
+                                         conv(h, self.cout, 3)])
+            _zero_(self.branch[2])
+        elif kind == "unet":
+            w = int(width or 32)
+            self.branch = _KeyUNet(self.cin, self.cout, (w, 2 * w, 3 * w), complex_w=cw)
+            _zero_(self.branch.head)
 
     @property
     def weight(self):
-        """The linear path's weight (the 1x1's, or the 3x3's): what diagnostics read."""
-        return self.lin.weight
+        """The linear path's (real part of the) weight, the 1x1's or the 3x3's: what diagnostics
+        read."""
+        return self.lin.real.weight if self.complex_w else self.lin.weight
 
     def _complex(self, z):
-        if self.kind == "conv3":
-            return _real_apply(self.lin, z)
-        out = _real_apply(self.lin, z)
+        out = _apply(self.lin, z)
+        if self.branch is None:
+            return out
         if isinstance(self.branch, nn.ModuleList):
             c1, thr, c2 = self.branch
-            return out + _real_apply(c2, thr(_real_apply(c1, z)))
+            return out + _apply(c2, thr(_apply(c1, z)))
         return out + self.branch(z)
 
     def forward(self, x):
@@ -483,6 +523,8 @@ class GuideKeyNet(nn.Module):
         if x.dim() == 4 and x.shape[1] == 2 * self.cin:                 # the planar state
             o = self._complex(torch.complex(x[:, :self.cin], x[:, self.cin:]))
             return torch.cat([o.real, o.imag], dim=1)
+        if self.complex_w:
+            raise TypeError("a complex-linear key net needs a complex (or planar) latent")
         if self.kind == "conv3":                                       # a real latent
             return self.lin(x)
         return self._complex(torch.complex(x, torch.zeros_like(x))).real
@@ -523,8 +565,6 @@ class GuidedGroupThreshold(GroupThreshold):
         self.separate_guide_w = bool(separate_guide_w) and self.grouped
         if guide_key not in GUIDE_KEYS:
             raise ValueError(f"guide_key must be one of {GUIDE_KEYS}, got {guide_key!r}")
-        if guide_key != "pixel" and self.complex_proj:
-            raise NotImplementedError("guide_key with complex_proj: GuideKeyNet is real-weighted")
         if guide_key != "pixel" and not self.separate_guide_w:
             raise ValueError(f"guide_key={guide_key!r} replaces the guide's OWN W_phi^g: it "
                              f"needs separate_guide_w=True and a grouped prox (Mh set)")
