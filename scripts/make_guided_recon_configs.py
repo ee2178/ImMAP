@@ -566,6 +566,14 @@ for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
 # floors) and the primal step's cap at 2. About 30x less guide attention than lggs (9 vs 225
 # candidates, 16 vs 64 key channels), refreshed 5x as often.
 #     MODELS=lggs_dualcdl SUPPORT_MASK=1 sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
+# ONLINE ESPIRiT, FAST (2026-12-04; DualCDL's route, physics/smaps.py espirit(method="fast",
+# subspace="gram"); notes/dualcdl_borrowables.md): G from the kernels' lags, the top eigenpair by
+# 12 repeated squarings, the calibration subspace from the float64 A^H A on the CPU. On an L40S
+# 36 ms per slice against 93 (the batched eigh), 1.5 GB against 3.4, and as close to a float64
+# reference (max 1.4e-3 inside the object; scripts/bench_vs_dualcdl.py espirit). Every newly
+# generated config gets it; a run resumes from its own saved config, so running cells keep theirs.
+ESPIRIT_SPEED = dict(espirit_method="fast", espirit_subspace="gram")
+
 DUALCDL_LGGS = dict(guide_window=3, Mh=16, dK=1, adj_blend=False, qk_init="torch",
                     init_strategy="spectral_norm", theta0=1.0, anchor=0.25, complex_proj=True,
                     zero_mean_analysis=True)
@@ -582,6 +590,17 @@ MODELS["lggs_dualcdl"] = dict(MODELS["lggs"], model=dict(MODELS["lggs"]["model"]
 MODELS["guide_split_ms32_dualcdl"] = dict(MODELS["guide_split_ms32"], model=dict(
     type="GuideSplit", params=dict(MODELS["guide_split_ms32"]["model"]["params"],
                                    **DUALCDL_LGGS)))
+# GUIDE-SPLIT, DIRECT (2026-12-04): no 1x1 K maps -- A_t and A_g analyse straight into one shared
+# 64-channel latent (M = Ms = 64, direct=True), K s = a (.) s with the gate kept: coupled dictionary
+# learning, one code and two dictionaries, the gate the only per-pixel departure from the guide.
+# A_g tied across layers (tie_A_g), so A_g w is formed once per forward. Otherwise
+# guide_split_ms32_dualcdl. The speed case: the two residual duals at 64 channels, not 169, and
+# no M <-> Ms maps (~1.6x faster per layer, projected from the L40S per-layer profile). If it
+# loses accuracy, an Ms ablation (direct at other widths) is the follow-up.
+#     MODELS=guide_split_direct64 SUPPORT_MASK=1 sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
+MODELS["guide_split_direct64"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
+                                   M=64, Ms=64, direct=True, tie_A_g=True)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
@@ -968,6 +987,9 @@ def make_config(r, model, g, grid):
     training.update(spec.get("training") or {})
     mri = dict(grid["lpdsnet"]["mri"], guide_R=int(g), guide_acs_lines=0,
                guide_mask_dist="uniform")
+    if mri.get("online_smaps") == "espirit":
+        # the fast online ESPIRiT (ESPIRIT_SPEED) under any of the grid's or the cell's options
+        mri["online_smaps_kws"] = dict(ESPIRIT_SPEED, **(mri.get("online_smaps_kws") or {}))
     if spec.get("online_smaps_kws"):
         # a cell's own online-map options on top of the grid's (e.g. phase_correct)
         mri["online_smaps_kws"] = dict(mri.get("online_smaps_kws") or {},

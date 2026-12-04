@@ -870,7 +870,7 @@ class GuidedGroupThreshold(GroupThreshold):
                 0, dtype=torch.complex128 if z.dtype == torch.float64 else torch.complex64))
             xi_a = compile_glue.compiled(_glue_envelope_post)(
                 e_self, outs, [Phi._lse] + [Om._lse for Om in Omegas], self.nheads, self.eps)
-            xi = self._anchored(self.beta_apply(xi_a), z)
+            xi = self.beta_apply(xi_a)                  # the anchor: in _scale_planar_code
             return self._scale_planar_code(z, xi, self.tau(sigma, ref=z), dual), cache
 
         e_self = self.apply_gamma(Phi, sq_mod(za))
@@ -907,10 +907,11 @@ class GuidedGroupThreshold(GroupThreshold):
             xa = torch.sqrt(self.apply_gamma(cache["Xi"], _abs2(ga)) + self.eps)
             xi_x = self.beta_apply(xa) if self.grouped else xa
             xi = torch.sqrt(xi ** 2 + cross["weight"] * xi_x ** 2)
-        xi = self._anchored(xi, z)                     # DualCDL's anchor (GroupThreshold); 0: off
         if planar:
-            # one fused kernel where expressible (models/clip_triton.py), as GroupThreshold
+            # one fused kernel where expressible (models/clip_triton.py), as GroupThreshold;
+            # DualCDL's anchor is applied there (inside the kernel)
             return self._scale_planar_code(z, xi, self.tau(sigma, ref=z), dual), cache
+        xi = self._anchored(xi, z)                     # DualCDL's anchor (GroupThreshold); 0: off
         q = self.tau(sigma, ref=z) / (xi + self.eps)
         if dual:
             # z - z relu(1 - q) = z min(1, q): the clip in one pass

@@ -75,14 +75,65 @@ class FFT2D(Operator):
         one of the two mask multiplies.  Exact, not an approximation: for a 0/1
         mask it agrees with the generic path bitwise, and the roll-commutation
         argument needs no parity assumption on H or W.
+
+        LINE MASKS: 1-D FFTs (DualCDL's `ops.SenseOp`; notes/dualcdl_borrowables.md).
+        When `|m|^2` is constant along one axis -- fastMRI's phase-encode lines are
+        columns, constant along the readout H -- the weight is too, and the 2-D
+        transforms split as F = F_H F_W with F_H^-1 F_H = I on that axis:
+
+            E^H E x = sum_c conj(s) . F_W^-1 [ ifftshift_W(|m|^2) . F_W (s . x) ]
+
+        Half the FFT work (the length-H transforms are gone) and the same map to
+        float rounding (tests/test_fast_gram.py).  Any other mask (SSDU's points,
+        a 2-D Poisson mask) keeps the 2-D form.
         """
-        w = self._gram_weight(mask)
-        U = fft.fftn(smaps * x, dim=(-2, -1), norm="ortho")
-        v = fft.ifftn(U * w, dim=(-2, -1), norm="ortho")
+        w, dim = self._gram_weight(mask)
+        if dim is None:
+            U = fft.fftn(smaps * x, dim=(-2, -1), norm="ortho")
+            v = fft.ifftn(U * w, dim=(-2, -1), norm="ortho")
+        else:
+            U = fft.fft(smaps * x, dim=dim, norm="ortho")
+            v = fft.ifft(U * w, dim=dim, norm="ortho")
         return torch.sum(torch.conj(smaps) * v, dim=1, keepdim=True)
 
+    @staticmethod
+    def _line_axis(mask, m2):
+        """The axis (-1 or -2) to transform along when `m2` = |mask|^2 is constant along the
+        other one, else None.
+
+        NO HOST SYNC IN THE STEP. Training builds a new E (and FFT2D) every step but gets the
+        SAME mask tensor back from physics.mask.get_mask_cached, so the answer is memoised on
+        the mask tensor itself (masks are never written in place: the cache hands them out).
+        A mask stored broadcast (size 1, or stride 0 from `expand`, on an axis) needs no look at
+        its values; any other is compared once -- one sync, the first time that tensor is seen.
+        (A sync per step cost lggs_dualcdl's forward ~20 ms of CPU run-ahead.)"""
+        cached = getattr(mask, "_immap_line_axis", "unset")
+        if cached != "unset":
+            return cached
+        dim = None
+        if m2.dim() >= 2:
+            H, W = m2.shape[-2], m2.shape[-1]
+            sh, sw = mask.stride(-2), mask.stride(-1)
+            if (H == 1 or sh == 0) and W > 1:
+                dim = -1
+            elif (W == 1 or sw == 0) and H > 1:
+                dim = -2
+            elif H > 1 and bool((m2 == m2[..., :1, :]).all()):
+                dim = -1
+            elif W > 1 and bool((m2 == m2[..., :, :1]).all()):
+                dim = -2
+        try:
+            mask._immap_line_axis = dim
+        except (AttributeError, RuntimeError):
+            pass
+        return dim
+
     def _gram_weight(self, mask):
-        """`ifftshift(|mask|^2)`, memoised against the mask's identity.
+        """(weight, axis): `ifftshift(|mask|^2)` and the axis of the 1-D form (None: 2-D),
+        memoised against the mask's identity.
+
+        For a line mask the weight is the 1-D one, `ifftshift` along that axis of
+        one line of `|mask|^2` (size 1 on the other axis, broadcast).
 
         One `E` serves every level of a V-cycle (`galerkin` reuses the same
         sub-operators), so this is built once per forward pass rather than once
@@ -94,9 +145,17 @@ class FFT2D(Operator):
         cached = getattr(self, "_gram_weight_cache", None)
         if cached is not None and cached[0] is mask:
             return cached[1]
-        w = fft.ifftshift(mask.abs() ** 2, dim=(-2, -1))
+        m2 = mask.abs() ** 2
+        dim = self._line_axis(mask, m2) if torch.is_tensor(m2) and m2.dim() >= 2 else None
+        if dim == -1:
+            w = fft.ifftshift(m2[..., :1, :], dim=-1)
+        elif dim == -2:
+            w = fft.ifftshift(m2[..., :, :1], dim=-2)
+        else:
+            w = fft.ifftshift(m2, dim=(-2, -1))
+        out = (w, dim)
         if not mask.requires_grad:
-            self._gram_weight_cache = (mask, w)
-        return w
+            self._gram_weight_cache = (mask, out)
+        return out
 
 

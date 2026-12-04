@@ -103,8 +103,11 @@ def test_no_operator_padding():
           torch.allclose(par_ref[0], par_emb[0], atol=1e-6))
     check("y~_embedded == zeropad(y~_reference)",
           torch.allclose(yt_emb, T.adjoint(yt_ref), atol=1e-5))
-    outside = float(yt_emb.abs().sum() - T.forward(yt_emb).abs().sum())
-    check("surrogate is exactly zero outside the window", abs(outside) < 1e-5,
+    # the largest |y~| OFF the window (not a difference of two float32 sums, which differs by
+    # summation rounding alone when the Gram's FFTs change; tests/test_fast_gram.py)
+    ones = torch.ones_like(yt_emb.real)
+    outside = float((yt_emb.abs() * (ones - T.adjoint(T.forward(ones)))).max())
+    check("surrogate is exactly zero outside the window", outside == 0.0,
           f"{outside:.2e}")
 
 

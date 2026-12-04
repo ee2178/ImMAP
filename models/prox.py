@@ -676,22 +676,27 @@ class GroupThreshold(nn.Module):
         xi_a = self._fused_envelope(za, Gamma)
         if xi_a is None:
             xi_a = torch.sqrt(self.apply_gamma(Gamma, self._abs2_planar(za)) + self.eps)
-        xi = self._anchored(self.beta_apply(xi_a) if self.grouped else xi_a, z)
-        return self._scale_planar_code(z, xi, tau, dual), cache
+        xi = self.beta_apply(xi_a) if self.grouped else xi_a
+        return self._scale_planar_code(z, xi, tau, dual), cache       # the anchor applied there
 
     def _scale_planar_code(self, z, xi, tau, dual):
-        """`z * relu(1 - q)` (shrink) or `z * min(1, q)` (clip), q = tau / (xi + eps), on a
+        """`z * relu(1 - q)` (shrink) or `z * min(1, q)` (clip), q = tau / (xi~ + eps), on a
         PLANAR code: one fused kernel where expressible (models/clip_triton.py), else eager.
-        Shared with the guided prox's planar path."""
+        Shared with the guided prox's planar path. `xi` is the envelope BEFORE the anchor:
+        xi~ = max(xi, anchor |z|) (`_anchored`) is formed here, inside the fused kernel
+        (which reads z anyway) or eagerly -- as four extra passes over the code per layer it
+        cost lggs_dualcdl 35% of its step (scripts/bench_vs_dualcdl.py ablate)."""
+        anchor = float(getattr(self, "anchor", 0.0) or 0.0)
         if SoftThreshold.FUSED:
             if not torch.is_grad_enabled():
-                out = scale_planar(z, xi, tau, self.eps, dual)
+                out = scale_planar(z, xi, tau, self.eps, dual, anchor=anchor)
             elif SoftThreshold.FUSED_GRAD:
-                out = scale_planar_grad(z, xi, tau, self.eps, dual)
+                out = scale_planar_grad(z, xi, tau, self.eps, dual, anchor=anchor)
             else:
                 out = None
             if out is not None:
                 return out
+        xi = self._anchored(xi, z)
         q = tau / (xi + self.eps)
         s = q.clamp_max(1.0) if dual else F.relu(1.0 - q)
         B, C2, H, W = z.shape

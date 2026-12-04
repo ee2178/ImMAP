@@ -229,14 +229,16 @@ def _prox_backward_planar(Z, T, G, GZ, PART, HW, M, TN, MHW, NB, EPS,
 
 
 @_jit
-def _scale_kernel_planar(Z, XI, T, OUT, n_elem, HW, TN, MHW, EPS,
-                         DUAL: tl.constexpr, BLOCK: tl.constexpr):
+def _scale_kernel_planar(Z, XI, T, OUT, n_elem, HW, TN, MHW, EPS, ANCHOR,
+                         DUAL: tl.constexpr, HAS_ANCHOR: tl.constexpr, BLOCK: tl.constexpr):
     """The GROUP prox's last step on a planar code: `out = z * s(t / (xi + eps))`.
 
     As `_prox_kernel_planar`, with the code's own modulus replaced by an
     envelope `XI` computed elsewhere (the windowed attention): real,
     (B, M, H, W), so complex element `i` reads `XI[i]`. `s` is `min(q, 1)` for
     the group clip (`DUAL`) and `relu(1 - q)` for the group shrink.
+    `HAS_ANCHOR`: the envelope is `max(xi, ANCHOR |z|)` per atom first (DualCDL's anchor,
+    models/prox.py GroupThreshold._anchored), |z| = sqrt(re^2 + im^2 + eps), read here.
     """
     pid = tl.program_id(0)
     i = pid * BLOCK + tl.arange(0, BLOCK)
@@ -247,6 +249,8 @@ def _scale_kernel_planar(Z, XI, T, OUT, n_elem, HW, TN, MHW, EPS,
     im = tl.load(Z + off + MHW, mask=m, other=0.0)
     x = tl.load(XI + i, mask=m, other=1.0)
     t = tl.load(T + (i // HW) % TN, mask=m, other=0.0)
+    if HAS_ANCHOR:
+        x = tl.maximum(x, ANCHOR * tl.sqrt(re * re + im * im + EPS))
 
     q = t / (x + EPS)
     if DUAL:
@@ -259,8 +263,8 @@ def _scale_kernel_planar(Z, XI, T, OUT, n_elem, HW, TN, MHW, EPS,
 
 
 @_jit
-def _scale_backward_planar(Z, XI, T, G, GZ, GXI, PART, HW, M, TN, MHW, NB, EPS,
-                           DUAL: tl.constexpr, BLOCK: tl.constexpr):
+def _scale_backward_planar(Z, XI, T, G, GZ, GXI, PART, HW, M, TN, MHW, NB, EPS, ANCHOR,
+                           DUAL: tl.constexpr, HAS_ANCHOR: tl.constexpr, BLOCK: tl.constexpr):
     """The backward of `_scale_kernel_planar`, on `_prox_backward_planar`'s grid.
 
     With den = xi + eps, q = t / den and ds/dq = +1 (clip, where q <= 1) or -1
@@ -271,7 +275,10 @@ def _scale_backward_planar(Z, XI, T, G, GZ, GXI, PART, HW, M, TN, MHW, NB, EPS,
         dL/dxi = -ds/dq (g . z) q / den             (per pixel: GXI, shaped like XI)
 
     There is no radial term: `s` does not depend on this pixel's own `z` here,
-    only through `xi`, whose gradient goes back out to the attention.
+    only through `xi`, whose gradient goes back out to the attention -- except
+    where the anchor binds (`HAS_ANCHOR`, ANCHOR |z| > xi): there the envelope
+    IS ANCHOR |z|, so its gradient goes to `z` radially, ANCHOR z / |z|, and
+    none to `xi` (ties go to `xi`).
     """
     r = tl.program_id(0)
     pb = tl.program_id(1)
@@ -286,6 +293,10 @@ def _scale_backward_planar(Z, XI, T, G, GZ, GXI, PART, HW, M, TN, MHW, NB, EPS,
     gi = tl.load(G + off + MHW, mask=m, other=0.0)
     x = tl.load(XI + xo, mask=m, other=1.0)
     t = tl.load(T + r % TN)
+    if HAS_ANCHOR:
+        a = tl.sqrt(re * re + im * im + EPS)
+        anc = ANCHOR * a > x
+        x = tl.where(anc, ANCHOR * a, x)
 
     den = x + EPS
     q = t / den
@@ -299,9 +310,17 @@ def _scale_backward_planar(Z, XI, T, G, GZ, GXI, PART, HW, M, TN, MHW, NB, EPS,
         s = tl.where(act, 1.0 - q, 0.0)
         w = tl.where(act, -d, 0.0)
 
-    tl.store(GZ + off, gr * s, mask=m)
-    tl.store(GZ + off + MHW, gi * s, mask=m)
-    tl.store(GXI + xo, -w * q, mask=m)
+    gx = -w * q
+    gzr = gr * s
+    gzi = gi * s
+    if HAS_ANCHOR:
+        rad = tl.where(anc, gx * ANCHOR / a, 0.0)
+        gzr += rad * re
+        gzi += rad * im
+        gx = tl.where(anc, 0.0, gx)
+    tl.store(GZ + off, gzr, mask=m)
+    tl.store(GZ + off + MHW, gzi, mask=m)
+    tl.store(GXI + xo, gx, mask=m)
     tl.store(PART + r * NB + pb, tl.sum(tl.where(m, w, 0.0), 0))
 
 
@@ -528,19 +547,30 @@ def clip_modulus_planar(z, t, eps):
 # ---------------------------------------------------------------------------
 #  the GROUP prox's scale step:  out = z * s(t / (xi + eps))
 # ---------------------------------------------------------------------------
-def _eager_scale_forward(z, xi, t4, eps, dual):
+def _anchor_env(re, im, xi, eps, anchor):
+    """`max(xi, anchor |z|)` and where the anchor binds (None at anchor 0)."""
+    if not anchor:
+        return xi, None, None
+    a = torch.sqrt(re * re + im * im + eps)
+    anc = anchor * a > xi
+    return torch.where(anc, anchor * a, xi), anc, a
+
+
+def _eager_scale_forward(z, xi, t4, eps, dual, anchor=0.0):
     """`_scale_kernel_planar` in torch."""
-    pairs, _, _ = _halves(z)
+    pairs, re, im = _halves(z)
+    xi, _, _ = _anchor_env(re, im, xi, eps, anchor)
     q = t4 / (xi + eps)
     s = q.clamp_max(1.0) if dual else (1.0 - q).clamp_min(0.0)
     return (pairs * s.unsqueeze(1)).reshape(z.shape)
 
 
-def _eager_scale_backward(z, xi, t4, g, eps, dual):
+def _eager_scale_backward(z, xi, t4, g, eps, dual, anchor=0.0):
     """`_scale_backward_planar` in torch
     -> `(dL/dz, dL/dxi, dL/dt per (batch, channel) as (B, M, 1, 1))`."""
     _, re, im = _halves(z)
     _, gr, gi = _halves(g)
+    xi, anc, a = _anchor_env(re, im, xi, eps, anchor)
     den = xi + eps
     q = t4 / den
     d = (gr * re + gi * im) / den
@@ -553,8 +583,14 @@ def _eager_scale_backward(z, xi, t4, g, eps, dual):
         act = q < 1.0
         s = torch.where(act, 1.0 - q, zero)
         w = torch.where(act, -d, zero)
-    gz = torch.stack((gr * s, gi * s), dim=1).reshape(z.shape)
-    return gz, -w * q, w.sum(dim=(2, 3), keepdim=True)
+    gx = -w * q
+    gzr, gzi = gr * s, gi * s
+    if anc is not None:
+        rad = torch.where(anc, gx * anchor / a, zero)
+        gzr, gzi = gzr + rad * re, gzi + rad * im
+        gx = torch.where(anc, zero, gx)
+    gz = torch.stack((gzr, gzi), dim=1).reshape(z.shape)
+    return gz, gx, w.sum(dim=(2, 3), keepdim=True)
 
 
 def _scale_args(z, xi, t):
@@ -570,21 +606,22 @@ def _scale_args(z, xi, t):
     return args
 
 
-def _scale_forward_impl(z, xi, t4, tf, TN, eps, dual, block=1024):
-    key = ("group forward", bool(dual))
+def _scale_forward_impl(z, xi, t4, tf, TN, eps, dual, block=1024, anchor=0.0):
+    key = ("group forward", bool(dual)) + (("anchor",) if anchor else ())
     if EMULATE or _STATE.get(key) is False:
-        return _eager_scale_forward(z, xi, t4.detach(), eps, dual)
+        return _eager_scale_forward(z, xi, t4.detach(), eps, dual, anchor)
     M, HW = z.shape[1] // 2, z.shape[2] * z.shape[3]
     n = z.numel() // 2
     out = torch.empty_like(z)
     try:
         _scale_kernel_planar[(triton.cdiv(n, block),)](
-            z, xi, tf, out, n, HW, TN, M * HW, float(eps), DUAL=bool(dual), BLOCK=block)
+            z, xi, tf, out, n, HW, TN, M * HW, float(eps), float(anchor), DUAL=bool(dual),
+            HAS_ANCHOR=bool(anchor), BLOCK=block)
     except Exception as e:                                    # noqa: BLE001
         _disable(key, f"{type(e).__name__}: {e}")
-        return _eager_scale_forward(z, xi, t4.detach(), eps, dual)
+        return _eager_scale_forward(z, xi, t4.detach(), eps, dual, anchor)
     if key not in _STATE:
-        ref = _eager_scale_forward(z, xi, t4.detach(), eps, dual)
+        ref = _eager_scale_forward(z, xi, t4.detach(), eps, dual, anchor)
         err = _rel_err(out, ref, z.abs().max())
         if not err < 1e-5:
             _disable(key, f"max rel err {err:.2e} against the eager formula")
@@ -593,29 +630,29 @@ def _scale_forward_impl(z, xi, t4, tf, TN, eps, dual, block=1024):
     return out
 
 
-def _scale_backward_impl(z, xi, t4, tf, TN, g, eps, dual, block=1024):
-    key = ("group backward", bool(dual))
+def _scale_backward_impl(z, xi, t4, tf, TN, g, eps, dual, block=1024, anchor=0.0):
+    key = ("group backward", bool(dual)) + (("anchor",) if anchor else ())
     if EMULATE or _STATE.get(key) is False:
-        return _eager_scale_backward(z, xi, t4, g, eps, dual)
+        return _eager_scale_backward(z, xi, t4, g, eps, dual, anchor)
     B, M, HW = z.shape[0], z.shape[1] // 2, z.shape[2] * z.shape[3]
     nb = triton.cdiv(HW, block)
     gz, gxi = torch.empty_like(z), torch.empty_like(xi)
     part = torch.empty(B * M * nb, device=z.device, dtype=torch.float32)
     try:
         _scale_backward_planar[(B * M, nb)](
-            z, xi, tf, g, gz, gxi, part, HW, M, TN, M * HW, nb, float(eps),
-            DUAL=bool(dual), BLOCK=block)
+            z, xi, tf, g, gz, gxi, part, HW, M, TN, M * HW, nb, float(eps), float(anchor),
+            DUAL=bool(dual), HAS_ANCHOR=bool(anchor), BLOCK=block)
     except Exception as e:                                    # noqa: BLE001
         _disable(key, f"{type(e).__name__}: {e}")
-        return _eager_scale_backward(z, xi, t4, g, eps, dual)
+        return _eager_scale_backward(z, xi, t4, g, eps, dual, anchor)
     gt = part.view(B, M, nb).sum(dim=2).view(B, M, 1, 1)
     if key not in _STATE:
-        rz, rx, rt = _eager_scale_backward(z, xi, t4, g, eps, dual)
+        rz, rx, rt = _eager_scale_backward(z, xi, t4, g, eps, dual, anchor)
         _, re, im = _halves(z)
         _, gr, gi = _halves(g)
         mass = ((gr * re + gi * im).abs() / (xi + eps).abs()).sum(dim=(2, 3)).max()
         ez = _rel_err(gz, rz, g.abs().max())
-        ex = _rel_err(gxi, rx, rx.abs().max())
+        ex = _rel_err(gxi, rx, rx.abs().max().clamp_min(1e-30))
         et = _rel_err(gt, rt, mass)
         if not (ez < 1e-4 and ex < 1e-4 and et < 1e-4):
             _disable(key, f"max rel err dz {ez:.2e}, dxi {ex:.2e}, dt {et:.2e} "
@@ -630,11 +667,11 @@ class _PlanarScale(torch.autograd.Function):
     gradients to the code, to the envelope and to the threshold."""
 
     @staticmethod
-    def forward(ctx, z, xi, t4, eps, dual):
+    def forward(ctx, z, xi, t4, eps, dual, anchor=0.0):
         tf = t4.reshape(-1).contiguous()
         ctx.save_for_backward(z, xi, t4)
-        ctx.eps, ctx.dual = eps, dual
-        return _scale_forward_impl(z, xi, t4, tf, tf.numel(), eps, dual)
+        ctx.eps, ctx.dual, ctx.anchor = eps, dual, anchor
+        return _scale_forward_impl(z, xi, t4, tf, tf.numel(), eps, dual, anchor=anchor)
 
     @staticmethod
     @once_differentiable
@@ -642,34 +679,39 @@ class _PlanarScale(torch.autograd.Function):
         z, xi, t4 = ctx.saved_tensors
         tf = t4.reshape(-1).contiguous()
         gz, gxi, gt = _scale_backward_impl(z, xi, t4, tf, tf.numel(), g.contiguous(),
-                                           ctx.eps, ctx.dual)
+                                           ctx.eps, ctx.dual, anchor=ctx.anchor)
         need = ctx.needs_input_grad
         return (gz if need[0] else None, gxi if need[1] else None,
-                gt.sum_to_size(t4.shape) if need[2] else None, None, None)
+                gt.sum_to_size(t4.shape) if need[2] else None, None, None, None)
 
 
-def scale_planar(z, xi, t, eps, dual=True):
-    """`z * s(t / (xi + eps))` on a planar code in one pass, NO autograd, or
+def _akey(anchor):
+    return ("anchor",) if anchor else ()
+
+
+def scale_planar(z, xi, t, eps, dual=True, anchor=0.0):
+    """`z * s(t / (xi~ + eps))` on a planar code in one pass, NO autograd, or
     None if this path cannot be taken. `xi` real, (B, M, H, W); `z`, `t` as in
-    `prox_planar`."""
-    if _STATE.get(("group forward", bool(dual))) is False:
+    `prox_planar`; xi~ = max(xi, anchor |z|) (xi itself at anchor 0)."""
+    if _STATE.get(("group forward", bool(dual)) + _akey(anchor)) is False:
         return None
     args = _scale_args(z, xi, t)
     if args is None:
         return None
-    return _scale_forward_impl(z, xi.contiguous(), *args, eps, dual)
+    return _scale_forward_impl(z, xi.contiguous(), *args, eps, dual, anchor=float(anchor))
 
 
-def scale_planar_grad(z, xi, t, eps, dual=True):
+def scale_planar_grad(z, xi, t, eps, dual=True, anchor=0.0):
     """`scale_planar` as a differentiable op (gradients to `z`, `xi` and `t`),
     or None if it cannot be taken or either of its kernels has been disabled."""
-    if (_STATE.get(("group forward", bool(dual))) is False
-            or _STATE.get(("group backward", bool(dual))) is False):
+    if (_STATE.get(("group forward", bool(dual)) + _akey(anchor)) is False
+            or _STATE.get(("group backward", bool(dual)) + _akey(anchor)) is False):
         return None
     args = _scale_args(z, xi, t)
     if args is None:
         return None
-    return _PlanarScale.apply(z, xi.contiguous(), args[0], float(eps), bool(dual))
+    return _PlanarScale.apply(z, xi.contiguous(), args[0], float(eps), bool(dual),
+                              float(anchor))
 
 
 # ===========================================================================

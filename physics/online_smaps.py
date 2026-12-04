@@ -178,7 +178,8 @@ def estimate_cost_gb(shape, n_kernels, dtype_bytes=8):
 def online_smaps(kspace, mask, method="espirit", acs_lines=None, kernel_size=4,
                  thresh_rowspace=0.05, thresh_eig=0.0, maxit=100,
                  walsh_ks=5, walsh_stride=2, walsh_phase_ref="virtual",
-                 window=None, clamp=ACS_CLAMP, phase_correct=False, return_lam=False):
+                 window=None, clamp=ACS_CLAMP, phase_correct=False, return_lam=False,
+                 espirit_method="fast", espirit_subspace="gram", espirit_squarings=12):
     """Coil maps from the measured centre of `kspace`.
 
     Parameters
@@ -229,6 +230,16 @@ def online_smaps(kspace, mask, method="espirit", acs_lines=None, kernel_size=4,
     -------
     (B, C, H, W) complex, unit-RSS wherever the maps are nonzero.
 
+    `espirit_method` : physics.smaps.espirit's per-pixel step: "eigdecomp" (batched eigh of
+             the accumulated G) or "fast" (G from the kernels' lags, top eigenpair by
+             repeated squaring; DualCDL's route, tests/test_espirit_fast.py).
+    `espirit_subspace`, `espirit_squarings` : espirit's `subspace` ("svd" | "gram") and
+             `squarings` (method "fast").
+             DEFAULT "fast" + "gram" since 2026-12-04, so runs resuming from configs saved
+             before (no espirit_method key) get it too: 36 vs 93 ms a knee slice on an L40S,
+             1.5 vs 3.4 GB, and as close to a float64 reference (max 1.4e-3 inside the
+             object; scripts/bench_vs_dualcdl.py espirit). "eigdecomp" + "svd" is the old
+             route, to reproduce older maps exactly.
     `kernel_size` defaults to 4 (since 2026-09-29; was 6) rather than
     `espirit`'s 8: the ACS is at most 32 x lines here, and the Hankel matrix
     has (32-ks+1)(lines-ks+1) rows against ks^2 * C columns. At the grid's
@@ -271,7 +282,8 @@ def online_smaps(kspace, mask, method="espirit", acs_lines=None, kernel_size=4,
     else:
         smaps, lam = espirit(kc, acs_size=(ax, ay), kernel_size=kernel_size,
                              thresh_rowspace=thresh_rowspace, thresh_eig=thresh_eig,
-                             maxit=maxit, return_lam=True)
+                             maxit=maxit, return_lam=True, method=espirit_method,
+                             subspace=espirit_subspace, squarings=espirit_squarings)
     if phase_correct:
         smaps = phase_correct_maps(smaps, ifftc(kc))
     return (smaps, lam) if return_lam else smaps

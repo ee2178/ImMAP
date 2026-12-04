@@ -170,6 +170,21 @@ def _glue_dual_pre(z, Ax, Ws, a):
     return z + Ax - _glue_heads(a, Ws)
 
 
+def _glue_neg_scale(a, s):
+    """-a (.) s, a (B, 1, h, w) one gate head over every channel of a planar s."""
+    return -(a * s)
+
+
+def _w(W, x):
+    """W x, or x itself when the map is absent (GuideSplitLayer(direct=True): no K)."""
+    return x if W is None else W(x)
+
+
+def _glue_add3(z, Ax, Wn):
+    """z + A x + Wn in one pass; its backward hands the one gradient to all three."""
+    return z + Ax + Wn
+
+
 def _glue_latent_step(s, z_s, kt, kg, tau, theta):
     s_new = s - tau * (z_s - kt - kg)
     return s_new, s_new + theta * (s_new - s)
@@ -202,10 +217,30 @@ class GuideSplitLayer(nn.Module):
     `prox_kws`: the guided group threshold's (LGGS's: Mh, window, guide_window, sim_fun, dK, ...).
     """
 
+    # SPEED (2026-12-04; scripts/bench_vs_dualcdl.py gslayer). Both are exact identities -- the
+    # maps change by fp roundoff only -- and class-level kill switches for an A/B.
+    #   COMMUTE_GATE  with one gate head, K^H z = Wh(a z) is formed as a Wh(z): the per-pixel
+    #                 gate on Ms channels instead of M (`Kh`)
+    #   FUSED_DUAL    planar + compiled glue: K s = W(a h s), the gate on Ms channels, and the
+    #                 dual's argument z + A x + W(-a h s) one 3-way sum (`_dual_update`); the clip
+    #                 stays the hand-written triton one. (Clip and sum in ONE compiled function
+    #                 was tried and lost: inductor stored the sum and re-read the M-channel
+    #                 tensors three times in the backward, 2.3 -> 2.8 ms a dual on an L40S.)
+    COMMUTE_GATE = True
+    FUSED_DUAL = True
+
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
-                 k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False):
+                 k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
+                 direct=False):
         super().__init__()
+        # direct (2026-12-04): no 1x1 maps -- A_t and A_g analyse straight into the shared
+        # latent (M = Ms), K s = a (.) s: one code for both contrasts, two dictionaries (coupled
+        # dictionary learning), the gate the only per-pixel departure from the guide
+        self.direct = bool(direct)
+        if self.direct and Ms is not None and int(Ms) != int(M):
+            raise ValueError(f"direct GuideSplit has no K: the latent IS the code, Ms = M; got "
+                             f"M = {M}, Ms = {Ms}")
         # zero_mean_analysis (the DualCDL repo's a_moments 0, as LGGSNet's): A_t and A_g zero-mean
         # over their taps, at init (GuideSplitNet, after the spectral scaling) and in project_();
         # the synthesis free
@@ -226,8 +261,12 @@ class GuideSplitLayer(nn.Module):
                     if self.joint else None)
         # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints, untied).
         # Ms < M: W expands the low-rank latent as LGGS's W_beta^T does, Wh compresses as W_alpha
-        self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
-        self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True) for _ in range(2))
+        if self.direct:
+            self.W_t = self.W_g = self.Wh_t = self.Wh_g = None
+        else:
+            self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
+            self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True)
+                                    for _ in range(2))
         self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
         self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
         self.cal_beta = nn.Parameter(torch.ones(()))   # h_eff = 1 + beta (h - 1), with acs_cal
@@ -267,9 +306,11 @@ class GuideSplitLayer(nn.Module):
         else:
             Q, _ = torch.linalg.qr(torch.randn(self.M, self.Ms, dtype=torch.complex64))
         for W in (self.W_t, self.W_g):
-            set_weight(W, Q[:, :, None, None])
+            if W is not None:
+                set_weight(W, Q[:, :, None, None])
         for Wh in (self.Wh_t, self.Wh_g):
-            set_weight(Wh, Q.T.conj()[:, :, None, None])
+            if Wh is not None:
+                set_weight(Wh, Q.T.conj()[:, :, None, None])
         for gate in (self.gate_t, self.gate_g):
             if gate.direct:
                 set_weight(gate.Wq, Q.T.conj()[:, :, None, None])
@@ -326,12 +367,19 @@ class GuideSplitLayer(nn.Module):
         return (h.conj() if conj else h) * s
 
     def K(self, W, a, s, h=None):
-        Ws = W(self._hs(h, s))
+        Ws = _w(W, self._hs(h, s))
         return _heads(a, Ws) if Ws.is_complex() else compile_glue.compiled(_glue_heads)(a, Ws)
 
     def Kh(self, Wh, a, z, h=None):
+        if a.shape[1] == 1 and self.COMMUTE_GATE:
+            # one gate head: a is a per-pixel scalar over all of z's channels and Wh is 1x1
+            # (linear per pixel), so Wh(a z) = a Wh(z) -- the product on Ms channels, not M
+            # (the M-channel a z, its write, its read and its backward pass are gone)
+            Wz = _w(Wh, z)
+            za = _heads(a, Wz) if Wz.is_complex() else compile_glue.compiled(_glue_heads)(a, Wz)
+            return self._hs(h, za, conj=True)
         za = _heads(a, z) if z.is_complex() else compile_glue.compiled(_glue_heads)(a, z)
-        return self._hs(h, Wh(za), conj=True)
+        return self._hs(h, _w(Wh, za), conj=True)
 
     @staticmethod
     def _gate(gate, code, s):
@@ -359,32 +407,49 @@ class GuideSplitLayer(nn.Module):
         """z + A x - K s, the residual dual's prox argument."""
         if z.is_complex():
             return z + Ax - self.K(W, a, s, h)
-        return compile_glue.compiled(_glue_dual_pre)(z, Ax, W(self._hs(h, s)), a)
+        return compile_glue.compiled(_glue_dual_pre)(z, Ax, _w(W, self._hs(h, s)), a)
+
+    def _dual_update(self, prox, z, Ax, W, a, s, sigma, h=None):
+        """prox(z + A x - K s), the residual dual's step. Planar, compiled glue and one gate head
+        (FUSED_DUAL): K s = a W(h s) = W(a h s) (a a per-pixel scalar, W 1x1), so the gate rides
+        on the Ms-channel side -- its backward reduces over Ms channels, not M, and no M-channel
+        a (.) grad is formed -- and the argument is one 3-way sum whose single gradient serves z,
+        A x and W s alike. Otherwise `_dual_arg`, as before. The prox is the same either way."""
+        if (self.FUSED_DUAL and not z.is_complex() and compile_glue.enabled()
+                and a.shape[1] == 1):
+            Wn = _w(W, self._hs(h, compile_glue.compiled(_glue_neg_scale)(a, s)))
+            arg = compile_glue.compiled(_glue_add3)(z, Ax, Wn)
+        else:
+            arg = self._dual_arg(z, Ax, W, a, s, h)
+        return prox(arg, sigma, None)[0]
 
     def guide_latent(self, g):
         """The guide in the latent, for R(s)'s guide window: v = Wh_g A_g g."""
-        return [self.Wh_g(self.A_g(g))]
+        return [_w(self.Wh_g, self.A_g(g))]
 
     # -- forward ------------------------------------------------------------------------------
-    def cold_start(self, y_t, g, sigma=None, h=None, cache=None):
-        x, Ag, Ax = y_t, self.A_g(g), self.A_t(y_t)
-        s = self.Wh_g(Ag)
+    def cold_start(self, y_t, g, sigma=None, h=None, cache=None, Ag=None):
+        x, Ax = y_t, self.A_t(y_t)
+        Ag = self.A_g(g) if Ag is None else Ag
+        s = _w(self.Wh_g, Ag)
         a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
         if self.gate_dK is not None and cache is not None:
             cache["gate"], cache["gate_n"] = (a_t, a_g), 1
         he = self._h(h)
-        z_t, _ = self.prox_t(self._dual_arg(torch.zeros_like(Ax), Ax, self.W_t, a_t, s, he),
-                             sigma, None)
-        z_g, _ = self.prox_g(self._dual_arg(torch.zeros_like(Ag), Ag, self.W_g, a_g, s),
-                             sigma, None)
+        z_t = self._dual_update(self.prox_t, torch.zeros_like(Ax), Ax, self.W_t, a_t, s, sigma,
+                                he)
+        z_g = self._dual_update(self.prox_g, torch.zeros_like(Ag), Ag, self.W_g, a_g, s, sigma)
         z_s, cache = self.prox_s(s, [s], sigma, cache)              # v = Wh_g A_g g = s here
         return (x, g, s, z_t, z_g, z_s), cache
 
-    def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None):
+    def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None,
+                Ag=None):
+        """`Ag`: A_g g when the net computed it once (GuideSplitNet(tie_A_g=True), guided)."""
         x, g, s, z_t, z_g, z_s = state
         planar = not x.is_complex()                  # the planar state (GuideSplitNet)
         he = self._h(h)
-        Ag = self.A_g(g)                             # guided: g = w, so this is A_g w throughout
+        if Ag is None:                               # guided: g = w, so this is A_g w throughout
+            Ag = self.A_g(g)
         a_t, a_g = self._gates(x, Ag, s, cache)      # the 1x1 attention, fixed for this sweep
         tau_x, th = self.tau_x(sigma, ref=x), self.theta(sigma, ref=x)
         tau_s = self.tau_s(sigma, ref=s)
@@ -404,12 +469,12 @@ class GuideSplitLayer(nn.Module):
                              self.Kh(self.Wh_g, a_g, z_g), tau_s, th)
         if self.joint:
             Ag_bar = self.A_g(g_bar)
-            v = [self.Wh_g(Ag_bar)]
+            v = [_w(self.Wh_g, Ag_bar)]
         else:
-            Ag_bar, v = Ag, [self.Wh_g(Ag)]
-        z_t, _ = self.prox_t(self._dual_arg(z_t, self.A_t(x_bar), self.W_t, a_t, s_bar, he),
-                             sigma, None)
-        z_g, _ = self.prox_g(self._dual_arg(z_g, Ag_bar, self.W_g, a_g, s_bar), sigma, None)
+            Ag_bar, v = Ag, [_w(self.Wh_g, Ag)]
+        z_t = self._dual_update(self.prox_t, z_t, self.A_t(x_bar), self.W_t, a_t, s_bar, sigma,
+                                he)
+        z_g = self._dual_update(self.prox_g, z_g, Ag_bar, self.W_g, a_g, s_bar, sigma)
         z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
         return (x_new, g_new, s_new, z_t, z_g, z_s), cache
 
@@ -446,8 +511,11 @@ class GuideSplitNet(nn.Module):
                  attn_backend="gather", triton_materialize=False, qk_init="torch",
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
-                 zero_mean_analysis=False):
+                 zero_mean_analysis=False, direct=False, tie_A_g=False):
         super().__init__()
+        # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
+        # guide is given, so A_g w is formed ONCE per forward and handed to every layer
+        self.tie_A_g = bool(tie_A_g)
         self.checkpoint_layers = bool(checkpoint_layers)
         if preproc not in ("kspace", "image"):
             raise ValueError(f"preproc must be 'kspace' or 'image', got {preproc!r}")
@@ -465,13 +533,16 @@ class GuideSplitNet(nn.Module):
                                 lam_s0=lam_s0, tau0=tau0, tau_s0=tau_s0, theta0=theta0,
                                 degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
                                 k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
-                                zero_mean_analysis=zero_mean_analysis)
+                                zero_mean_analysis=zero_mean_analysis, direct=direct)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
         proto.zero_mean_analysis_()                  # DualCDL's init: A zero-mean, B free
         self.layers = nn.ModuleList([proto] + [copy.deepcopy(proto) for _ in range(self.K - 1)])
         tie_latent_prox_(self.layers)
+        if self.tie_A_g:
+            for layer in self.layers[1:]:
+                layer.A_g = self.layers[0].A_g
         if gate_dK is not None:
             # a gate built on one layer serves the next gate_dK - 1: one set of gate weights for
             # the net (as LGGS's tied W's), else most layers' gates would never be used
@@ -557,15 +628,18 @@ class GuideSplitNet(nn.Module):
             if state is not None:
                 state = tuple(to_planar(t) for t in state)
         cache = {}
+        # tied A_g, guided: the guide's codes once for the whole net
+        Ag = self.layers[0].A_g(g0) if (self.tie_A_g and not self.joint) else None
         if state is None:
-            state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache)
+            state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache, Ag=Ag)
         ck = self.checkpoint_layers and torch.is_grad_enabled()
         for layer in self.layers:
             if ck:
                 state, cache = self._checkpointed(layer, state, y_t, E_t, sigma, yg_t, E_g, h,
-                                                  cache)
+                                                  cache, Ag)
             else:
-                state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache)
+                state, cache = layer(state, y_t, E_t, sigma, y_g=yg_t, E_g=E_g, h=h, cache=cache,
+                                     Ag=Ag)
         if planar:
             state = tuple(to_complex(t) for t in state)
         x_hat = post(state[0], params)
@@ -582,12 +656,12 @@ class GuideSplitNet(nn.Module):
         return bool(MGLPDSNet.PLANAR_STATE)
 
     @staticmethod
-    def _checkpointed(layer, state, y_t, E_t, sigma, y_g, E_g, h, cache):
+    def _checkpointed(layer, state, y_t, E_t, sigma, y_g, E_g, h, cache, Ag=None):
         """One layer under a non-reentrant checkpoint (recomputed in the backward). The latent
         prox's cache (adjacencies and refresh counter) goes in as a COPY: the recompute starts
         from the same cache as the forward did, so it builds or reuses the same adjacency."""
         def f(*st):
-            return layer(st, y_t, E_t, sigma, y_g=y_g, E_g=E_g, h=h, cache=dict(cache))
+            return layer(st, y_t, E_t, sigma, y_g=y_g, E_g=E_g, h=h, cache=dict(cache), Ag=Ag)
         return checkpoint(f, *state, use_reentrant=False)
 
     @torch.no_grad()
@@ -601,5 +675,5 @@ class GuideSplitNet(nn.Module):
         L = self.layers[0]
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
-                f"gate_dK={L.gate_dK}, "
+                f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
                 f"params={n}")

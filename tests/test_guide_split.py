@@ -194,6 +194,87 @@ def test_planar_compiled_matches_complex():
             assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, err, float(g0[n].norm()))
 
 
+def test_speed_paths_are_the_same_map():
+    """COMMUTE_GATE (a Wh z for Wh(a z)) and FUSED_DUAL (K s = W(a h s), the dual's argument one
+    3-way sum) against both off: the same outputs and gradients, planar and
+    complex, with the ACS gain; and the fused dual is the one taken on the planar path."""
+    import models.guide_split as gs
+    from models.guide_split import GuideSplitLayer
+    calls = []
+    orig = gs.compile_glue.compiled
+
+    def spy(fn):                                  # which glue the layer asks for
+        calls.append(fn.__name__)
+        return orig(fn)
+    cases = [dict(SMALL, Ms=4, k_Mh=None, gate_dK=2),
+             dict(SMALL, Ms=4, k_Mh=None, acs_cal=dict(acs_lines=4, sigma=3.0))]
+    keep = (GuideSplitLayer.COMMUTE_GATE, GuideSplitLayer.FUSED_DUAL)
+    try:
+        gs.compile_glue.compiled = spy
+        for kws in cases:
+            for planar in (False, True):
+                runs = []
+                for on in (False, True):
+                    GuideSplitLayer.COMMUTE_GATE = GuideSplitLayer.FUSED_DUAL = on
+                    calls.clear()
+                    runs.append(_run(kws, planar))
+                    fused = "_glue_add3" in calls
+                    assert fused == (on and planar), (kws, planar, on)
+                (o0, g0), (o1, g1) = runs
+                assert torch.allclose(o0[0], o1[0], rtol=1e-4, atol=1e-5), (kws, planar)
+                top = max(float(v.norm()) for v in g0.values())
+                for n in set(g0) & set(g1):
+                    err = float((g0[n] - g1[n]).norm())
+                    assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, planar, err)
+                for n in set(g0) ^ set(g1):
+                    assert float((g0.get(n, g1.get(n))).abs().max()) == 0.0, n
+    finally:
+        gs.compile_glue.compiled = orig
+        GuideSplitLayer.COMMUTE_GATE, GuideSplitLayer.FUSED_DUAL = keep
+
+
+DIRECT = dict(SMALL, Ms=8, k_Mh=None, direct=True, tie_A_g=True, gate_dK=2)
+
+
+def test_direct_tied_guide_dictionary():
+    """direct (no K; M = Ms) with A_g tied: no 1x1 maps, one A_g for every layer, the cold
+    start's latent IS A_g w, A_g w formed once per forward, gradients reach the tied A_g; the
+    planar + compiled path and checkpointing give the same map."""
+    torch.manual_seed(0)
+    net = GuideSplitNet(K=4, dK=2, **DIRECT)
+    L0 = net.layers[0]
+    assert all(m is None for m in (L0.W_t, L0.W_g, L0.Wh_t, L0.Wh_g))
+    assert all(layer.A_g is L0.A_g for layer in net.layers)
+    assert sum(p.numel() for p in L0.A_g.parameters()) == sum(
+        p.numel() for n, p in net.named_parameters() if ".A_g." in n)
+    try:
+        GuideSplitNet(K=2, **dict(DIRECT, Ms=4))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("direct needs Ms = M")
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    calls = []
+    hnd = L0.A_g.register_forward_hook(lambda *a: calls.append(1))
+    out, state = net(E.forward(x_gt), guide=w, E=E)
+    hnd.remove()
+    assert len(calls) == 1, len(calls)                          # once per forward
+    (out - x_gt).abs().pow(2).mean().backward()
+    assert L0.A_g.conv_real.weight.grad is not None
+    assert float(L0.A_g.conv_real.weight.grad.abs().max()) > 0
+    # the same map planar + compiled, and checkpointed
+    (o0, g0), (o1, g1) = (_run(dict(DIRECT), p) for p in (False, True))
+    assert torch.allclose(o0[0], o1[0], rtol=1e-4, atol=1e-5)
+    top = max(float(v.norm()) for v in g0.values())
+    for n in set(g0) & set(g1):
+        assert float((g0[n] - g1[n]).norm()) <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, n
+    (o2, g2) = _run(dict(DIRECT, checkpoint_layers=True), False)
+    assert torch.allclose(o0[0], o2[0], atol=1e-6)
+    for n in g0:
+        assert torch.allclose(g0[n], g2[n], atol=1e-6), n
+
+
 def test_gate_refresh_every_dK():
     """gate_dK: the gates are built on layers 0, 3 (counting the cold start as one), reused in
     between; one gate module for the net; checkpointing still gives the same map."""

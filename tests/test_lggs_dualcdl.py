@@ -50,6 +50,49 @@ def test_anchor_bounds_the_group_clip_and_is_off_at_zero():
         raise AssertionError("an anchor outside [0, 1] must be refused")
 
 
+def test_anchor_inside_the_fused_clip():
+    """The anchor formed inside the fused planar clip (models/clip_triton.py, emulated on the CPU
+    through its autograd Function) is the eager chain's max(xi, c |z|): outputs and gradients,
+    clip and shrink; and the hand-written backward is the autograd of its own forward."""
+    import models.clip_triton as ct
+    from models.prox import SoftThreshold
+    torch.manual_seed(0)
+    keep = (ct.EMULATE, SoftThreshold.FUSED, SoftThreshold.FUSED_GRAD)
+    try:
+        for dual in (True, False):
+            torch.manual_seed(1)
+            p = GroupThreshold(8, Mh=4, window=5, tau0=0.3, anchor=0.25)
+            z0 = _planar(50.0 * _rand(2, 8, 10, 10))
+            gy = torch.randn_like(z0)
+            outs = []
+            for fused in (False, True):
+                ct.EMULATE, SoftThreshold.FUSED, SoftThreshold.FUSED_GRAD = fused, fused, fused
+                z = z0.clone().requires_grad_(True)
+                o = p.fenchel(z)[0] if dual else p._planar_prox(z, None, None, dual=False)[0]
+                gz, *gp = torch.autograd.grad((o * gy).sum(), [z] + list(p.parameters()),
+                                              allow_unused=True)
+                outs.append((o.detach(), gz, gp))
+            (o0, g0, p0), (o1, g1, p1) = outs
+            assert torch.allclose(o0, o1, atol=1e-5), dual
+            assert torch.allclose(g0, g1, atol=1e-4, rtol=1e-4), (dual, (g0 - g1).abs().max())
+            for a, b in zip(p0, p1):
+                if a is not None:
+                    assert torch.allclose(a, b, atol=1e-4, rtol=1e-4), dual
+        # the eager backward formula against autograd of the eager forward, anchor binding
+        z = _planar(_rand(1, 6, 7, 7, seed=4) * 3).requires_grad_(True)
+        xi = (torch.rand(1, 6, 7, 7) * 2).requires_grad_(True)
+        t4 = torch.full((1, 6, 1, 1), 0.7, requires_grad=True)
+        g = torch.randn_like(z)
+        for dual in (True, False):
+            out = ct._eager_scale_forward(z, xi, t4, 1e-6, dual, anchor=0.5)
+            ref = torch.autograd.grad((out * g).sum(), (z, xi, t4))
+            got = ct._eager_scale_backward(z.detach(), xi.detach(), t4.detach(), g, 1e-6, dual, 0.5)
+            for a, b in zip(got, ref):
+                assert torch.allclose(a, b.reshape(a.shape), atol=1e-5), dual
+    finally:
+        ct.EMULATE, SoftThreshold.FUSED, SoftThreshold.FUSED_GRAD = keep
+
+
 def test_guided_prox_anchor():
     torch.manual_seed(0)
     z, g = 50.0 * _rand(1, 8, 12, 12), 50.0 * _rand(1, 8, 12, 12, seed=1)

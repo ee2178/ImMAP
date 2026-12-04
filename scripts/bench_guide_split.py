@@ -168,9 +168,14 @@ def main():
     ap.add_argument("--agree", nargs="*", default=[],
                     help="cells to check fused against +eager first (K = --agree-K)")
     ap.add_argument("--agree-K", type=int, default=4)
+    ap.add_argument("--no-cudnn-benchmark", action="store_true",
+                    help="untuned cuDNN; train.py autotunes (training.cudnn_benchmark, default true), "
+                         "and untuned the knee steps run 1.5-2.2x slower (bench_vs_dualcdl.py)")
     args = ap.parse_args()
     device = torch.device("cuda")
-    print(f"[bench] {torch.cuda.get_device_name(0)}, torch {torch.__version__}", flush=True)
+    torch.backends.cudnn.benchmark = not args.no_cudnn_benchmark
+    print(f"[bench] {torch.cuda.get_device_name(0)}, torch {torch.__version__}, cudnn.benchmark "
+          f"{torch.backends.cudnn.benchmark}", flush=True)
     for name in args.agree:
         agree(name, args.agree_K, args, device)
     res = {}
