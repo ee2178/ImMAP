@@ -13,8 +13,8 @@ is applied to the same lam. The anatomy reference (`--reference`) is the full-k-
 Otsu foreground ("otsu", the foreground the intensity statistics use) or its OBJECT mask
 ("object", physics/object_mask.py::rss_object_mask: the anatomy's connected component, opened,
 closed and hole-filled, so free-standing bright objects -- skin markers -- are background) or
-"smooth", the object mask of the Gaussian-blurred RSS (`--ref-sigma`; the one that holds on PDFS,
-where the unblurred foreground fragments).
+"smooth", the largest component of the Gaussian-blurred RSS's Otsu foreground, closed and
+hole-filled (`--ref-sigma`; the one that holds on PDFS, where the unblurred foreground fragments).
 Per slice and threshold:
 
     cut        foreground pixels OUTSIDE the support / foreground pixels   (want ~0)
@@ -70,11 +70,19 @@ def reference_mask(rss, reference="otsu", sigma=3.0):
     if reference == "object":
         return rss_object_mask(a)[0, 0]
     if reference == "smooth":
-        # the anatomy's envelope: the object mask of the BLURRED RSS -- on low-SNR PDFS the
-        # unblurred Otsu foreground breaks into pieces and the brightest pixel's piece can be a
-        # small fluid pocket; blurred, the tissue is one component and a free-standing marker
-        # (a few pixels) stays a separate one
-        return rss_object_mask(gaussian_blur(a, sigma), open_px=2, close_px=5)[0, 0]
+        # the anatomy's envelope: the Otsu foreground of the BLURRED RSS, its largest component by
+        # area, closed and hole-filled -- on low-SNR PDFS the unblurred foreground breaks into
+        # pieces and the brightest pixel's piece can be a fluid pocket or a marker; blurred, the
+        # tissue is one component and a free-standing marker (a few pixels) a separate, small one
+        from scipy import ndimage
+        blur = gaussian_blur(a, sigma)
+        m = (blur > otsu_threshold(blur))[0, 0].cpu().numpy()
+        lab, n = ndimage.label(m)
+        if n == 0:
+            return torch.zeros_like(rss, dtype=torch.bool)
+        big = lab == (1 + int(np.argmax(ndimage.sum(m, lab, range(1, n + 1)))))  # largest AREA
+        big = ndimage.binary_fill_holes(ndimage.binary_closing(big, iterations=3))
+        return torch.from_numpy(big).to(rss.device)
     return (a > otsu_threshold(a))[0, 0]
 
 
