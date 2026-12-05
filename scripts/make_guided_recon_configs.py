@@ -597,10 +597,16 @@ MODELS["guide_split_ms32_dualcdl"] = dict(MODELS["guide_split_ms32"], model=dict
 # guide_split_ms32_dualcdl. The speed case: the two residual duals at 64 channels, not 169, and
 # no M <-> Ms maps (~1.6x faster per layer, projected from the L40S per-layer profile). If it
 # loses accuracy, an Ms ablation (direct at other widths) is the follow-up.
-#     MODELS=guide_split_direct64 SUPPORT_MASK=1 sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
-MODELS["guide_split_direct64"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
-    type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
-                                   M=64, Ms=64, direct=True, tie_A_g=True)))
+# WIDTHS (2026-12-04): direct at 64, 121 (11^2) and 169 (LPDSNet's M) -- what the shared code's
+# width buys once the K maps are gone; at 169 the duals are as wide as ms32_dualcdl's.
+#     MODELS="guide_split_direct64 guide_split_direct121 guide_split_direct169" SUPPORT_MASK=1 #         sbatch --array=0-2 --export=ALL bigpurple/guided_recon_knee.sbatch
+# RESULT (2026-12-05): every direct width trains far below ms32_dualcdl -- the K maps (the 1x1
+# conv between the latent and each contrast's codes) matter; runs cancelled.
+GUIDE_SPLIT_DIRECT_WIDTHS = (64, 121, 169)
+for _m in GUIDE_SPLIT_DIRECT_WIDTHS:
+    MODELS[f"guide_split_direct{_m}"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
+        type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
+                                       M=_m, Ms=_m, direct=True, tie_A_g=True)))
 # GATES REBUILT EVERY LAYER (2026-12-05): gate_dK 1 -- the gates formed afresh at every sweep from
 # that sweep's x, A_g g and s (DualCDL's dK 1, for K's gates), their weights still tied across
 # layers, so the cell differs from its base ONLY in how often the gates are rebuilt. Timed at the
@@ -612,15 +618,16 @@ for _b in ("guide_split_ms32", "guide_split_ms32_dualcdl"):
 # JOINT GUIDE-SPLIT (2026-12-05): the guide reconstructed too, from its OWN undersampled k-space
 # (joint=True: g a primal with its data term 1/2 ||E_g g - y_g||^2; E_g the target's coil maps on
 # the guide's lines), both images supervised (task "joint_recon": l(x) + guide_loss_weight l(g),
-# the guide against its fully-sampled scan). guide_split_ms32_dualcdl otherwise. Meant for an
-# ACCELERATED guide (--guide-accels 2 4 ...): its guided counterpart is guide_split_ms32_dualcdl at
-# the same guide_R, fed the zero-filled guide.
-#     MODELS="guide_split_ms32_dualcdl guide_split_joint" GUIDE_ACCELS="2 4" SUPPORT_MASK=1 #         sbatch --array=0-3 --export=ALL bigpurple/guided_recon_knee.sbatch
+# the guide against its fully-sampled scan). guide_split_ms32_dualcdl_gate1 otherwise (gates
+# rebuilt every layer). Meant for an ACCELERATED guide (--guide-accels 2 4 ...): its guided
+# counterpart is guide_split_ms32_dualcdl_gate1 at the same guide_R, fed the zero-filled guide,
+# and TGVN's is tgvn_c6_ownmaps (the g1 reference on this protocol).
+#     MODELS="tgvn_c6_ownmaps guide_split_ms32_dualcdl_gate1 guide_split_joint" GUIDE_ACCELS="2 4" #         SUPPORT_MASK=1 sbatch --array=0-5 --export=ALL bigpurple/guided_recon_knee.sbatch
+_GS_JOINT_BASE = MODELS["guide_split_ms32_dualcdl_gate1"]
 MODELS["guide_split_joint"] = dict(
-    MODELS["guide_split_ms32_dualcdl"], task="joint_recon",
-    model=dict(type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
-                                              joint=True)),
-    training=dict(MODELS["guide_split_ms32_dualcdl"].get("training") or {}, guide_loss_weight=1.0))
+    _GS_JOINT_BASE, task="joint_recon",
+    model=dict(type="GuideSplit", params=dict(_GS_JOINT_BASE["model"]["params"], joint=True)),
+    training=dict(_GS_JOINT_BASE.get("training") or {}, guide_loss_weight=1.0))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],

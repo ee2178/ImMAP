@@ -250,10 +250,12 @@ alongside x, which TGVN does not do.
   - `joint_recon` now honours `use_organ_mask`, so these cells sit on the same _supp protocol as
     the guided ones. The guide uses the target's maps, so it has the same support.
 - **Cells**:
-  - `guide_split_joint` is guide_split_ms32_dualcdl with joint=True and guide_loss_weight 1.
-  - Its guided counterpart at the same guide_R is guide_split_ms32_dualcdl, given the zero-filled
-    guide.
-  - Run both at `GUIDE_ACCELS="2 4"`. TGVN's g2 configs already exist.
+  - `guide_split_joint` is guide_split_ms32_dualcdl_gate1 with joint=True and guide_loss_weight 1.
+  - Its guided counterpart at the same guide_R is guide_split_ms32_dualcdl_gate1, given the
+    zero-filled guide. TGVN's is tgvn_c6_ownmaps.
+  - All three run at `GUIDE_ACCELS="2 4"`.
+  - The direct cells (no K maps, at widths 64 / 121 / 169) all trained far below
+    ms32_dualcdl, so the 1×1 K maps matter. Those runs were cancelled.
 - **Gate every layer**:
   - `guide_split_ms32_gate1` and `guide_split_ms32_dualcdl_gate1` set gate_dK = 1. The gates are
     rebuilt at every sweep, with their weights still tied, so the only change is the refresh rate
