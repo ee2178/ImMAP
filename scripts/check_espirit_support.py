@@ -12,7 +12,9 @@ return_lam=True, with the offline job's ACS / kernel / row-space settings) and e
 is applied to the same lam. The anatomy reference (`--reference`) is the full-k-space RSS's
 Otsu foreground ("otsu", the foreground the intensity statistics use) or its OBJECT mask
 ("object", physics/object_mask.py::rss_object_mask: the anatomy's connected component, opened,
-closed and hole-filled, so free-standing bright objects -- skin markers -- are background).
+closed and hole-filled, so free-standing bright objects -- skin markers -- are background) or
+"smooth", the object mask of the Gaussian-blurred RSS (`--ref-sigma`; the one that holds on PDFS,
+where the unblurred foreground fragments).
 Per slice and threshold:
 
     cut        foreground pixels OUTSIDE the support / foreground pixels   (want ~0)
@@ -52,10 +54,34 @@ from physics.smaps import espirit                                     # noqa: E4
 METRICS = ("cut", "cut_e", "over", "over_e", "dice", "sup")
 
 
-def slice_metrics(rss, lam, thresholds, reference="otsu"):
+def gaussian_blur(a, sigma):
+    """(1, 1, H, W) real -> the same, Gaussian-blurred (separable, reflect-padded)."""
+    r = max(int(3 * sigma), 1)
+    x = torch.arange(-r, r + 1, dtype=a.dtype, device=a.device)
+    k = torch.exp(-0.5 * (x / sigma) ** 2)
+    k = k / k.sum()
+    a = torch.nn.functional.pad(a, (r, r, r, r), mode="reflect")
+    a = torch.nn.functional.conv2d(a, k.view(1, 1, 1, -1))
+    return torch.nn.functional.conv2d(a, k.view(1, 1, -1, 1))
+
+
+def reference_mask(rss, reference="otsu", sigma=3.0):
     a = rss[None, None].float()
     if reference == "object":
-        fg = rss_object_mask(a)[0, 0]
+        return rss_object_mask(a)[0, 0]
+    if reference == "smooth":
+        # the anatomy's envelope: the object mask of the BLURRED RSS -- on low-SNR PDFS the
+        # unblurred Otsu foreground breaks into pieces and the brightest pixel's piece can be a
+        # small fluid pocket; blurred, the tissue is one component and a free-standing marker
+        # (a few pixels) stays a separate one
+        return rss_object_mask(gaussian_blur(a, sigma), open_px=2, close_px=5)[0, 0]
+    return (a > otsu_threshold(a))[0, 0]
+
+
+def slice_metrics(rss, lam, thresholds, reference="otsu", sigma=3.0):
+    a = rss[None, None].float()
+    if reference in ("object", "smooth"):
+        fg = reference_mask(rss, reference, sigma)
     else:
         fg = (a > otsu_threshold(a))[0, 0]
     nfg = fg.sum().clamp_min(1)
@@ -92,7 +118,11 @@ def main():
     ap.add_argument("--thresh-rowspace", type=float, default=0.05)
     ap.add_argument("--method", default="eigdecomp", choices=("eigdecomp", "power", "fast"))
     ap.add_argument("--subspace", default="svd", choices=("svd", "gram"))
-    ap.add_argument("--reference", default="otsu", choices=("otsu", "object"))
+    ap.add_argument("--reference", default="otsu", choices=("otsu", "object", "smooth"))
+    ap.add_argument("--ref-sigma", type=float, default=3.0,
+                    help="the 'smooth' reference's Gaussian blur, pixels")
+    ap.add_argument("--slice-range", type=int, nargs=2, default=None, metavar=("LO", "HI"),
+                    help="sample slices from [LO, HI) only (the loader's start/end_slice)")
     ap.add_argument("--panel-slices", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -115,7 +145,11 @@ def main():
     rows, keep = [], []
     for vi, (pd_path, fs_path, n, _) in enumerate(pairs):
         path = fs_path if args.contrast == "pdfs" else pd_path
-        sls = sorted(set(np.linspace(0, n - 1, args.slices_per_volume).round().astype(int)))
+        lo, hi = (0, n) if args.slice_range is None else (args.slice_range[0],
+                                                          min(args.slice_range[1], n))
+        if hi <= lo:
+            continue
+        sls = sorted(set(np.linspace(lo, hi - 1, args.slices_per_volume).round().astype(int)))
         with h5py.File(path, "r") as f:
             k = torch.from_numpy(f["kspace"][sls]).to(args.device, torch.complex64)
         for j, sl in enumerate(sls):
@@ -127,7 +161,7 @@ def main():
                                  return_lam=True, method=args.method, subspace=args.subspace)
             rss = ifftc(kj)[0].abs().pow(2).sum(0).sqrt().cpu()
             lam = lam[0].float().cpu()
-            m, fg = slice_metrics(rss, lam, ts, args.reference)
+            m, fg = slice_metrics(rss, lam, ts, args.reference, args.ref_sigma)
             rows.append(dict(volume=os.path.basename(path), slice=int(sl), n_slices=int(n),
                              **{f"{k_}@{t:g}": v for t in ts for k_, v in m[t].items()}))
             keep.append((m[args.current]["cut_e"], os.path.basename(path), int(sl), rss, lam, fg,
