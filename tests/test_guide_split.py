@@ -374,6 +374,59 @@ def test_symmetric_keys():
     assert not torch.allclose(outs[False], outs[True])
 
 
+def test_guide_logits():
+    """guide_logit0: one learned logit per R(s) guide branch (two with sym_keys) and layer, on the
+    warm-up schedule (guide_logit0 on layer 0, 0 from layer K // 3); gradients reach them. In the
+    prox: the fused merge (offsets on the branches' log-sum-exps) is the gather joint softmax with
+    the offsets on the scores, and offsets -> -inf leave the self-only threshold."""
+    import torch.nn.functional as F
+    from models.circulant_attention import Circulant, _abs2
+    from models.circulant_similarity import circulant_similarity_window
+    from models.guided_prox import GuidedGroupThreshold, merge_joint
+
+    E_t, E_g = operator(seed=0), operator(seed=1)
+    x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    torch.manual_seed(3)
+    # dK 1, as the cells: on gather a layer's offsets act where it rebuilds the adjacency
+    net = GuideSplitNet(K=6, Ms=6, joint=True, sym_keys=True, guide_logit0=-4.0, dK=1, **SMALL)
+    vals = [L.prox_s.prox.guide_logit.detach() for L in net.layers]
+    assert all(v.shape == (2, 1) for v in vals)
+    assert [float(v[0, 0]) for v in vals] == [-4.0, -2.0, 0.0, 0.0, 0.0, 0.0]
+    x_hat, extra = net(E_t.forward(x_gt), E=E_t, y_g=E_g.forward(g_gt), E_g=E_g)
+    ((x_hat - x_gt).abs().pow(2).mean() + (extra["guide_recon"] - g_gt).abs().pow(2).mean()).backward()
+    _check_grads(net, ["layers.0.prox_s.prox.guide_logit", "layers.1.prox_s.prox.guide_logit"])
+    assert GuideSplitNet(K=2, Ms=6, joint=True, **SMALL).layers[0].prox_s.prox.guide_logit is None
+
+    p = GuidedGroupThreshold(6, Mh=4, window=1, guide_window=3, guide_logit_branches=2)
+    with torch.no_grad():
+        p.guide_logit.copy_(torch.tensor([[1.3], [-0.7]]))
+    z, g1, g2 = crandn(1, 6, 7, 7), crandn(1, 6, 7, 7), crandn(1, 6, 7, 7)
+    q, ks, kg = p._project_qk(z, [g1, g2], None)
+    vs = [_abs2(p.Walpha(z)), _abs2(p._guide_alpha(g1)), _abs2(p._guide_alpha(g2))]
+    Phi, Om = p._gather_adjacencies(q, ks, kg, (7, 7))
+    want = sum(p.apply_gamma(A, v) for A, v in zip([Phi] + Om, vs))
+    qh, outs, lses = p._to_heads(q), [], []
+    for k, win, sim, v in ((ks, 1, p.self_sim, vs[0]), (kg[0], 3, p.sim_fun, vs[1]),
+                           (kg[1], 3, p.sim_fun, vs[2])):
+        sc, col, crow = circulant_similarity_window(sim, qh, p._to_heads(k), win)
+        outs.append(p.apply_gamma(Circulant(F.softmax(sc, -1), col, crow, (7, 7), win), v))
+        lses.append(torch.logsumexp(sc, -1))
+    got = merge_joint(outs, p._offset_lses(lses), p.nheads)
+    assert torch.allclose(got, want, rtol=1e-4, atol=1e-6), (got - want).abs().max()
+    Phi0, Om0 = p._gather_adjacencies(q, ks, kg, (7, 7), offsets=False)
+    plain = sum(p.apply_gamma(A, v) for A, v in zip([Phi0] + Om0, vs))
+    assert not torch.allclose(plain, want)                     # the offsets do something
+    with torch.no_grad():
+        p.guide_logit.fill_(-60.0)
+    assert torch.allclose(p(z, [g1, g2], None, {})[0], p(z, None, None, {})[0], atol=1e-5)
+    try:
+        p(z, [g1], None, {})
+    except ValueError as e:
+        assert "2 guide branch" in str(e)
+    else:
+        raise AssertionError("a guide count unlike the offsets' must raise")
+
+
 def test_guided_ignores_guide_measurement_args():
     """Guided mode: g stays the given guide through every layer."""
     E = operator()

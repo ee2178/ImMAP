@@ -51,7 +51,10 @@ What is set here:
                  combination under the operator's own (online) maps, x0_source "operator",
                  since the offline maps' phase reference is not the operator's.
     guide        mri.guide_R: the PD scan undersampled by equispaced lines with no centre
-                 (TGVN's side mask), redrawn per training step; 1 = fully sampled
+                 (TGVN's side mask), redrawn per training step; 1 = fully sampled. Cells with
+                 guide_acs (the *_gacs cells, 2026-12-05) give the guide a GUIDE_ACS_LINES centre
+                 block, and their joint recons the guide's own online maps from it
+                 (mri.guide_smaps "online", training/joint_recon.py)
     TGVN         upstream defaults (12 cascades, 18 chans) + a noise-level plane in each
                  regularizer (cond_sigma; upstream TGVN takes no noise level), on the
                  OPERATOR'S online ESPIRiT maps (use_smaps) instead of its own SensitivityModel:
@@ -649,6 +652,24 @@ MODELS["guide_split_joint"] = dict(
 MODELS["guide_split_joint_sym"] = dict(MODELS["guide_split_joint"], model=dict(
     type="GuideSplit", params=dict(MODELS["guide_split_joint"]["model"]["params"],
                                    sym_keys=True)))
+# THE GUIDE WITH ITS OWN ACS AND MAPS (2026-12-05). The no-ACS guide runs above showed bright spots
+# in the joint guide recon: the target's maps (PDFS ACS) cannot represent 1.5-15% of the PD scan's
+# coil energy, and the undersampled guide folds it inside the anatomy (training/joint_recon.py).
+# The protocol from here: the accelerated guide keeps a GUIDE_ACS_LINES centre block (the target's
+# 4% of 368, 15 lines; R counts the outer lines only, as the target's), joint recons calibrate the
+# guide's own online maps on it (guide_smaps "online"), and R_g 4 and 6 (R_g 2 left almost nothing
+# to reconstruct). TGVN is upstream's method as published -- the side scan reduced with the main
+# scan's maps -- on the same guide sampling.
+# guide_split_joint_sym_glogit: guide_split_joint_sym plus R(s)'s per-layer guide logits
+# (guide_logit0 -4 rising to 0 over the first K // 3 = 10 layers: the self entry dominant while
+# both images are aliased; models/guide_split.py GUIDE LOGITS).
+#     MODELS="tgvn_c6_ownmaps_gacs guide_split_joint_sym_glogit_gacs" GUIDE_ACCELS="4 6" #         SUPPORT_MASK=1 sbatch --array=0-3 --export=ALL bigpurple/guided_recon_knee.sbatch
+GUIDE_ACS_LINES = 15
+MODELS["guide_split_joint_sym_glogit"] = dict(MODELS["guide_split_joint_sym"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_joint_sym"]["model"]["params"],
+                                   guide_logit0=-4.0)))
+for _b in ("tgvn_c6_ownmaps", "guide_split_joint_sym", "guide_split_joint_sym_glogit"):
+    MODELS[f"{_b}_gacs"] = dict(MODELS[_b], guide_acs=True)
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
@@ -1042,6 +1063,11 @@ def make_config(r, model, g, grid):
         # a cell's own online-map options on top of the grid's (e.g. phase_correct)
         mri["online_smaps_kws"] = dict(mri.get("online_smaps_kws") or {},
                                        **spec["online_smaps_kws"])
+    if spec.get("guide_acs") and int(g) > 1:
+        # the guide's own ACS block; a joint recon calibrates the guide's maps on it
+        mri["guide_acs_lines"] = GUIDE_ACS_LINES
+        if spec["task"] == "joint_recon":
+            mri["guide_smaps"] = "online"
     if int(g) > 1 and spec["task"] in ("recon", "joint_recon"):
         # COMPLEMENTARY validation sampling (2026-11-17): the target keeps lines at offset 0, the
         # accelerated guide samples midway between its own spacing, so the two scans' lines

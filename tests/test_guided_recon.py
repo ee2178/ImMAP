@@ -1599,10 +1599,14 @@ def test_joint_lggs_cell_config():
     with tempfile.TemporaryDirectory() as out:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make_guided_recon_configs.py"),
                         "--out", out, "--models", "joint_lggs", "lggs", "guide_split_joint",
+                        "guide_split_joint_sym_glogit_gacs", "tgvn_c6_ownmaps_gacs",
                         "--guide-accels", "1", "8"],
                        check=True, cwd=REPO, stdout=subprocess.DEVNULL)
         cfgs = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}.json")))
-                for n in ("joint_lggs_R8_g8", "lggs_R8_g8", "lggs_R8_g1", "guide_split_joint_R8_g8")}
+                for n in ("joint_lggs_R8_g8", "lggs_R8_g8", "lggs_R8_g1", "guide_split_joint_R8_g8",
+                          "guide_split_joint_sym_glogit_gacs_R8_g8",
+                          "guide_split_joint_sym_glogit_gacs_R8_g1",
+                          "tgvn_c6_ownmaps_gacs_R8_g8")}
     from training.joint_recon import train_joint_recon
     cfg = cfgs["joint_lggs_R8_g8"]
     assert cfg["model"]["type"] == "JointLGGS" and cfg["task"] == "joint_recon"
@@ -1610,8 +1614,17 @@ def test_joint_lggs_cell_config():
     assert (cfg["mri"]["guide_R"], cfg["mri"]["guide_val_offset"]) == (8, 4)
     assert cfgs["lggs_R8_g8"]["mri"]["guide_val_offset"] == 4
     assert "guide_val_offset" not in cfgs["lggs_R8_g1"]["mri"]        # fully sampled: no key
+    # the *_gacs cells: a guide ACS block; the joint recon calibrates the guide's own maps on it,
+    # TGVN (upstream's method) keeps its own, so its recon config carries no guide_smaps
+    gl = cfgs["guide_split_joint_sym_glogit_gacs_R8_g8"]
+    assert (gl["mri"]["guide_acs_lines"], gl["mri"]["guide_smaps"]) == (15, "online")
+    assert gl["model"]["params"]["guide_logit0"] == -4.0 and gl["model"]["params"]["sym_keys"]
+    tg = cfgs["tgvn_c6_ownmaps_gacs_R8_g8"]["mri"]
+    assert tg["guide_acs_lines"] == 15 and "guide_smaps" not in tg
+    g1 = cfgs["guide_split_joint_sym_glogit_gacs_R8_g1"]["mri"]      # fully sampled: no ACS key
+    assert g1["guide_acs_lines"] == 0 and "guide_smaps" not in g1
     params = inspect.signature(train_joint_recon).parameters
-    for c in (cfg, cfgs["guide_split_joint_R8_g8"]):
+    for c in (cfg, cfgs["guide_split_joint_R8_g8"], gl):
         assert c["task"] == "joint_recon"
         for block in ("training", "mri", "paths"):
             for k in c[block]:
@@ -1659,6 +1672,29 @@ def test_train_joint_recon_end_to_end():
                               guide_R=4, guide_val_offset=2, use_organ_mask=True,
                               noise_std=(0.0, 0.001), val_seed=0, save_dir=os.path.join(d, "gs"))
             assert any("val/guide_psnr" in c for c in wb_gs.calls)
+            # the guide's OWN maps (guide_smaps "online"): calibrated on its ACS block (6 lines,
+            # the target's 4), handed to the net as E_g, and the guide logits / symmetric keys on
+            seen_acs = []
+            osm.online_smaps = lambda y, mask, **kw: (seen_acs.append(kw.get("acs_lines")),
+                                                      torch.full_like(y, C ** -0.5))[1]
+            gl = GuideSplitNet(K=3, M=8, Ms=6, P=5, s=2, Mh=4, guide_window=5, k_Mh=4,
+                               joint=True, sym_keys=True, guide_logit0=-4.0)
+            got_E_g = []
+            fwd = gl.forward
+            gl.forward = lambda *a, **k: (got_E_g.append(k.get("E_g") is not None), fwd(*a, **k))[1]
+            wb_gl = FakeWandb()
+            train_joint_recon(gl, torch.optim.Adam(gl.parameters(), lr=1e-4), None, "cpu",
+                              loader(), loader(), wandb=wb_gl, num_epochs=1, steps_per_epoch=2,
+                              val_every_epochs=1, R=4, acs_lines=4, online_smaps="espirit",
+                              guide_R=4, guide_val_offset=2, guide_acs_lines=6,
+                              guide_smaps="online", use_organ_mask=True,
+                              noise_std=(0.0, 0.001), val_seed=0, save_dir=os.path.join(d, "gl"))
+            assert 6 in seen_acs and 4 in seen_acs and got_E_g and all(got_E_g)
+            assert any("val/guide_psnr" in c for c in wb_gl.calls)
+            raises(ValueError, lambda: train_joint_recon(
+                gl, None, None, "cpu", loader(), None, num_epochs=1, steps_per_epoch=1, R=4,
+                acs_lines=4, online_smaps="espirit", guide_R=4, guide_smaps="online",
+                save_dir=d), "guide_acs_lines")
 
             class NoGuideRecon(torch.nn.Module):          # a net that reconstructs no guide
                 guided, guide_domain, pad_stride = True, "kspace", 1
@@ -1687,6 +1723,19 @@ def test_train_joint_recon_end_to_end():
         assert "fully sampled" in gcap and "no ACS" in gcap and "R=4" in gcap
         assert to_uint8_image(gpanel).max() > 1
         assert panel_tiles((panel, caption))[0] == 5 and panel_tiles((gpanel, gcap))[0] == 4
+
+
+def test_guide_map_phase_alignment():
+    """align_map_phase: maps that differ from the reference by a per-pixel phase come back as the
+    reference (the guide keeps the target's phase convention); orthogonal pixels are untouched."""
+    from training.joint_recon import align_map_phase
+    g = torch.Generator().manual_seed(4)
+    ref = torch.randn(2, 5, 6, 7, dtype=torch.complex64, generator=g)
+    phi = torch.rand(2, 1, 6, 7, generator=g) * 6.28
+    maps = ref * torch.polar(torch.ones_like(phi), phi)
+    assert torch.allclose(align_map_phase(maps, ref), ref, atol=1e-5)
+    zero = torch.zeros_like(ref)
+    assert torch.equal(align_map_phase(maps, zero), maps)
 
 
 def test_loader_volumes_filter():

@@ -44,6 +44,13 @@ SYMMETRIC KEYS (`sym_keys`, joint recon, 2026-12-05): both images are degraded t
 should key R(s) alone -- a second guide-window branch keyed on the target, Wh_t A_t x, joins the guide's
 under the one joint softmax, and s starts at a LEARNED per-channel combination of the two
 projections (s0_mix, 1/2 and 1/2 at init: how far each image is trusted at the start).
+GUIDE LOGITS (`guide_logit0`, 2026-12-05): s0_mix sets that trust once; these carry it through the
+unroll. Each layer's R(s) adds a learned logit per guide branch and head to every score of the
+branch inside the joint softmax (a constant on a branch's log-sum-exp in the fused merge: no
+kernel change). Negative, the self entry dominates and R(s) acts as a per-pixel threshold, the
+LPDS end; it starts at guide_logit0 on layer 0 and rises linearly to 0 by guide_logit_layers
+(K // 3), JointLGGS's plain-threshold warm-up (K0) made soft and learned. With sym_keys the two
+branches' logits are separate, so each layer can also weigh the target's keys against the guide's.
 
 PER-SCAN CONTRAST CALIBRATION (`acs_cal`, optional): h_t = the RATIO-IMAGE GAIN of the guide onto
 the target fitted on this measurement's ACS band (models/contrast_transfer.py::local_gain on
@@ -541,7 +548,8 @@ class GuideSplitNet(nn.Module):
                  attn_backend="gather", triton_materialize=False, qk_init="torch",
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
-                 zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False):
+                 zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
+                 guide_logit0=None, guide_logit_layers=None):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -561,6 +569,12 @@ class GuideSplitNet(nn.Module):
                         # on its dual clip, complex-linear W_theta / W_phi / W_alpha, and the
                         # adjacency formed afresh at every refresh
                         anchor=anchor, complex_proj=complex_proj, adj_blend=adj_blend)
+        # guide_logit0 (2026-12-05): R(s)'s guide branches (the guide's; with sym_keys the
+        # target's too) get a learned logit per layer and head inside the joint softmax (module
+        # docstring). None: none (no parameters).
+        self.guide_logit0 = None if guide_logit0 is None else float(guide_logit0)
+        if self.guide_logit0 is not None:
+            prox_kws.update(guide_logit_branches=2 if sym_keys else 1, guide_logit0=0.0)
         proto = GuideSplitLayer(M, Ms, P=P, stride=s, joint=joint, lam_t0=lam_t0, lam_g0=lam_g0,
                                 lam_s0=lam_s0, tau0=tau0, tau_s0=tau_s0, theta0=theta0,
                                 degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
@@ -573,6 +587,14 @@ class GuideSplitNet(nn.Module):
         proto.zero_mean_analysis_()                  # DualCDL's init: A zero-mean, B free
         self.layers = nn.ModuleList([proto] + [copy.deepcopy(proto) for _ in range(self.K - 1)])
         tie_latent_prox_(self.layers)
+        if self.guide_logit0 is not None:
+            # the warm-up schedule: guide_logit0 at layer 0, rising linearly to 0 at layer
+            # guide_logit_layers (K // 3 by default) and 0 after -- the self entry dominant while
+            # both images are aliased, as JointLGGS's K0 plain-threshold layers, but learned
+            n = max(int(guide_logit_layers or self.K // 3), 1)
+            with torch.no_grad():
+                for k, layer in enumerate(self.layers):
+                    layer.prox_s.prox.guide_logit.fill_(self.guide_logit0 * max(0.0, 1 - k / n))
         if self.tie_A_g:
             for layer in self.layers[1:]:
                 layer.A_g = self.layers[0].A_g
@@ -649,7 +671,9 @@ class GuideSplitNet(nn.Module):
         y_t, E_t, params, post = self._pre(y, E)
         if self.joint:
             if y_g is None and guide is not None:
-                y_g, E_g = self._side_measurement(guide, y, E)
+                # E_g given (joint_recon's guide_smaps="online": the guide's own maps) is kept
+                y_g, E_side = self._side_measurement(guide, y, E)
+                E_g = E_side if E_g is None else E_g
             if y_g is None:
                 raise ValueError("a joint GuideSplitNet needs the guide's measurement: the side "
                                  "k-space as `guide`, or y_g and E_g")
@@ -732,5 +756,5 @@ class GuideSplitNet(nn.Module):
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
-                f"sym_keys={L.sym_keys}, "
+                f"sym_keys={L.sym_keys}, guide_logit0={self.guide_logit0}, "
                 f"params={n}")

@@ -7,9 +7,19 @@ For nets that reconstruct BOTH contrasts (models/joint_lggs.py::JointLGGSNet): t
     loss = l(x_hat, x*) + guide_loss_weight * l(g_hat, g*)
 
 with l the run's `loss_type` (the recon registry, e.g. magnitude-nl1-nl2), x* the stored target
-image and g* the FULLY-SAMPLED guide coil-combined under the operator's maps -- the maps the net's
-guide operator uses, so g_hat and g* share a coil combination. Supervising the guide keeps the
-guide branch an honest reconstruction rather than a free latent.
+image and g* the FULLY-SAMPLED guide coil-combined under the maps the net's guide operator uses, so
+g_hat and g* share a coil combination. Supervising the guide keeps the guide branch an honest
+reconstruction rather than a free latent.
+
+THE GUIDE'S MAPS (`guide_smaps`, 2026-12-05). "target" (the first runs): the guide operator is the
+target's with the guide's lines, the target's online maps. Those are calibrated on the PDFS ACS and
+cannot represent all of the PD scan (1.5-15% of a slice's guide coil energy lay outside their span;
+fat that PDFS suppresses is the likely cause): g* = S_t^H F^-1 y_g drops that energy, and an
+undersampled guide folds it onto its alias positions, where the data term then puts bright spots
+that no prior removes (a pure SENSE fit reproduces them; the same fit on consistent data does not).
+"online": the guide gets an ACS block (mri.guide_acs_lines) and its OWN online maps from it, the
+target's estimator and options, phase-aligned per pixel to the target's maps (`align_map_phase`)
+so the two complex images keep one phase reference; E_g, g* and the zero-filled guide all use them.
 
 The measurement is train_recon's exactly (training/recon.py): the target mask, measured k-space +
 AWGN, online ESPIRiT maps, the image-domain embedding, and the guide undersampled per guide_R --
@@ -43,10 +53,43 @@ from visualization.wandb_image import wandb_image
 BESTVAL_CKPT = "net_bestval.ckpt"
 
 
+def align_map_phase(maps, ref, eps=1e-12):
+    """`maps` rotated per pixel onto `ref`'s phase convention: s <- s sgn(sum_c conj(s_c) ref_c).
+
+    ESPIRiT fixes each map set's per-pixel phase by its own reference (the strongest coil,
+    physics/smaps.py), and the guide's strongest coil need not be the target's. Where the two
+    sets span the same coil profile this makes them agree, so the guide image keeps the target's
+    phase reference (the latent couples the two complex images); where they are orthogonal
+    (|sum| ~ 0) the maps are left as they are."""
+    a = (maps.conj() * ref).sum(dim=1, keepdim=True)
+    mag = a.abs()
+    ph = torch.where(mag > eps, a / mag.clamp_min(eps), torch.ones_like(a))
+    return maps * ph
+
+
+def guide_maps(side_guide, ref_maps, *, guide_acs_lines, online_smaps, online_smaps_kws):
+    """(maps_g, mask_g): the guide's OWN online maps from its sampled ACS block (the target's
+    estimator and options, acs_lines = the guide's), phase-aligned to the target's maps, and its
+    sampled lines as a (B, 1, H, W) mask."""
+    from physics.online_smaps import online_smaps as estimate
+    H = side_guide.shape[-2]
+    cols = side_guide.abs().sum(dim=1, keepdim=True).sum(dim=-2, keepdim=True) > 0   # (B,1,1,W)
+    mask_g = cols.to(side_guide.real.dtype).expand(-1, 1, H, -1)
+    with torch.no_grad():
+        maps = estimate(side_guide, mask_g, method=online_smaps or "espirit",
+                        **dict(online_smaps_kws or {}, acs_lines=int(guide_acs_lines)))
+    return align_map_phase(maps, ref_maps), mask_g
+
+
 def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center_frac,
              adjust_accel, kspace_type, noise_std, noise_dist, online_smaps, online_smaps_kws,
-             guide_R, guide_acs_lines, guide_mask_dist, guide_offset, generator=None):
-    """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask)."""
+             guide_R, guide_acs_lines, guide_mask_dist, guide_offset, guide_smaps="target",
+             generator=None):
+    """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask, E_g).
+
+    guide_smaps "target": the guide shares the target's maps and the net builds its operator
+    from the side k-space (E_g None). "online": the guide's own maps from its ACS block
+    (`guide_maps`), E_g built here on them, and g*, g_zf combined with them too."""
     kspace, smaps, image, organ, pad_hw, side = _unpack(batch)
     if side is None or isinstance(side, dict):
         raise ValueError("joint_recon needs a paired loader with ONE side slice (guide_slices 1)")
@@ -69,15 +112,30 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
                                          device=generator.device if generator else "cpu"))
     side_guide = _guide(net, side, maps, T, device, guide_R, guide_acs_lines, guide_mask_dist,
                         guide_offset)
-    g_star = Sense(maps).adjoint(ifftc(side))                  # the full guide, operator maps
-    g_zf = Sense(maps).adjoint(ifftc(side_guide)) if side_guide.dim() == 4 else None
+    E_g = None
+    if guide_smaps == "online":
+        if side_guide.dim() != 4:
+            raise ValueError("guide_smaps='online' needs one k-space guide (B, C, H, W)")
+        if not int(guide_acs_lines or 0):
+            raise ValueError("guide_smaps='online' calibrates on the guide's ACS block: set "
+                             "mri.guide_acs_lines > 0")
+        maps_g, mask_g = guide_maps(side_guide, maps, guide_acs_lines=guide_acs_lines,
+                                    online_smaps=online_smaps, online_smaps_kws=online_smaps_kws)
+        E_g, _ = embed_for_net(net, Mask(mask_g) @ FFT2D() @ Sense(maps_g), image, pad_hw)
+    elif guide_smaps == "target":
+        maps_g = maps
+    else:
+        raise ValueError(f"guide_smaps must be 'target' or 'online', got {guide_smaps!r}")
+    g_star = Sense(maps_g).adjoint(ifftc(side))                # the full guide, the guide's maps
+    g_zf = Sense(maps_g).adjoint(ifftc(side_guide)) if side_guide.dim() == 4 else None
     sigma = torch.as_tensor(sigma_n, device=device, dtype=torch.float32).reshape(-1, 1, 1, 1)
     organ = organ.to(device, non_blocking=True)
-    return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf, organ
+    return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf, organ, E_g
 
 
-def _run(net, y, E, T, sigma, side_guide):
-    out, extra = net(y, E=E, sigma=sigma, guide=side_guide)
+def _run(net, y, E, T, sigma, side_guide, E_g=None):
+    kws = {} if E_g is None else {"E_g": E_g}           # the guide's own operator (guide_smaps)
+    out, extra = net(y, E=E, sigma=sigma, guide=side_guide, **kws)
     if not isinstance(extra, dict) or "guide_recon" not in extra:
         raise ValueError(f"{type(net).__name__} returns no 'guide_recon': joint_recon needs a "
                          f"net that reconstructs the guide too (e.g. JointLGGS)")
@@ -112,6 +170,7 @@ def train_joint_recon(
     whiten_kspace=False, center_frac=None, adjust_accel=False, online_smaps="espirit",
     online_smaps_kws=None, val_kspace_type=None, guide_R=1, guide_acs_lines=0,
     guide_mask_dist="uniform", guide_val_offset=0,
+    guide_smaps="target",            # "online": the guide's own maps from its ACS (_measure)
     # ---- paths (cfg["paths"]) ----
     save_dir=None, ckpt=None, save_ckpt_fn=save_ckpt,
 ):
@@ -123,11 +182,12 @@ def train_joint_recon(
     net.to(device).train()
     print(f"[joint_recon] {type(net).__name__} -- "
           f"{sum(p.numel() for p in net.parameters())} parameters, guide R {guide_R}, "
-          f"lambda_g {float(guide_loss_weight):g}")
+          f"lambda_g {float(guide_loss_weight):g}, guide maps {guide_smaps}")
     meas = dict(R=R, acs_lines=acs_lines, mask_dist=mask_dist, mask_offset=mask_offset,
                 center_frac=center_frac, adjust_accel=adjust_accel, noise_dist=noise_dist,
                 online_smaps=online_smaps, online_smaps_kws=online_smaps_kws, guide_R=guide_R,
-                guide_acs_lines=guide_acs_lines, guide_mask_dist=guide_mask_dist)
+                guide_acs_lines=guide_acs_lines, guide_mask_dist=guide_mask_dist,
+                guide_smaps=guide_smaps)
     os.makedirs(save_dir, exist_ok=True)
     ckpt_path = os.path.join(save_dir, "net.ckpt")
     bestval_path = os.path.join(save_dir, BESTVAL_CKPT)
@@ -150,10 +210,10 @@ def train_joint_recon(
             except StopIteration:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
-            y, E, T, sigma, sg, x_star, g_star, _, _, organ = _measure(
+            y, E, T, sigma, sg, x_star, g_star, _, _, organ, E_g = _measure(
                 batch, net, device, kspace_type=kspace_type, noise_std=noise_std,
                 guide_offset="random", **meas)
-            x_hat, g_hat = _run(net, y, E, T, sigma, sg)
+            x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g)
             l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
             l_g = loss_fn(*apply_loss_mask(g_star, g_hat, organ, use_organ_mask), sigma)
             loss = l_t + float(guide_loss_weight) * l_g
@@ -249,10 +309,10 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
     acc = {k: 0.0 for k in keys}
     n, panel = 0, None
     for batch in loader:
-        y, E, T, sigma, sg, x_star, g_star, x_zf, g_zf, organ = _measure(
+        y, E, T, sigma, sg, x_star, g_star, x_zf, g_zf, organ, E_g = _measure(
             batch, net, device, noise_std=noise_std, generator=gen, guide_offset=guide_offset,
             **meas)
-        x_hat, g_hat = _run(net, y, E, T, sigma, sg)
+        x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g)
         b = x_star.shape[0]
         for pre, est, ref in (("", x_hat, x_star), ("zf_", x_zf, x_star),
                               ("guide_", g_hat, g_star), ("guide_zf_", g_zf, g_star)):

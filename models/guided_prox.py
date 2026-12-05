@@ -54,6 +54,17 @@ own row-softmax and blends them with a learned, noise-adaptive scalar
 
     xi_a^2 = omega * Phi (W_alpha z)^2 + |1 - omega| * sum_g Omega_g (W_alpha v_g)^2
 
+GUIDE LOGIT OFFSETS (`guide_logit_branches`, 2026-12-05): a learned logit c_g per guide branch and
+head, added to every score of Omega_g inside the joint simplex,
+
+    joint weight of (g, k) proportional to exp(s_gk + c_g)
+
+so c_g -> -inf is the self-only threshold and c_g = 0 the plain joint softmax. Under gather it is
+added to the scores; under flex / triton to the branch's log-sum-exp before `merge_joint` (the
+same simplex exactly). A caller sets one per layer (models/guide_split.py's warm-up schedule).
+With dK > 1 the fused merge applies every layer's own offsets to the cached adjacency, while
+gather applies the rebuilding layer's (its softmax is materialised there); at dK = 1 they agree.
+
 `guide_blend="additive"` drops the competition between self and guide altogether: each branch
 keeps its own row-softmax and the guide energy is ADDED, scaled by a learned gain kappa >= 0
 (noise-adaptive like tau) and averaged over the G guides:
@@ -559,7 +570,8 @@ class GuidedGroupThreshold(GroupThreshold):
     def __init__(self, M, guide_window=None, joint_softmax=True, guide_blend=None,
                  guide_gain0=1.0, triton_materialize=False, self_sim_fun=None,
                  adj_blend=True, similarity_scale="learned", separate_guide_w=False,
-                 guide_key="pixel", guide_key_width=None, **kws):
+                 guide_key="pixel", guide_key_width=None, guide_logit_branches=0,
+                 guide_logit0=0.0, **kws):
         super().__init__(M, **kws)
         # the guide's own key / energy transforms (module docstring); copies of the image's
         self.separate_guide_w = bool(separate_guide_w) and self.grouped
@@ -619,6 +631,16 @@ class GuidedGroupThreshold(GroupThreshold):
         # joint softmax on flex / triton: exact, through the branches' log-sum-exps
         # (module docstring, `merge_joint`)
         self.joint_fused = self.joint_softmax and self.attn_backend != "gather"
+
+        # GUIDE LOGIT OFFSETS (2026-12-05; module docstring): one learned logit per guide branch
+        # and head, added to every score of that branch inside the joint simplex. Not tied across
+        # layers. 0 branches: none (no parameter; checkpoints unchanged).
+        n_logit = int(guide_logit_branches or 0)
+        if n_logit and guide_blend != "joint":
+            raise ValueError("guide logit offsets act inside the joint softmax: they need "
+                             f"guide_blend='joint', got {guide_blend!r}")
+        self.guide_logit = (nn.Parameter(torch.full((n_logit, self.nheads), float(guide_logit0)))
+                            if n_logit else None)
 
         # Only the non-joint path has a blend to learn; the joint softmax makes
         # the branches compete directly, so `omega` would be redundant there
@@ -719,6 +741,30 @@ class GuidedGroupThreshold(GroupThreshold):
                              block_mask=self._flex_block_mask(q, win),
                              compiled=self._flex_fn)
 
+    # -- guide logit offsets ---------------------------------------------------
+    def _check_logit_branches(self, n):
+        if n != self.guide_logit.shape[0]:
+            raise ValueError(f"this prox has guide logit offsets for "
+                             f"{self.guide_logit.shape[0]} guide branch(es), got {n}")
+
+    def _offset_scores(self, s, c):
+        """Gather scores (B * heads, Q, K) + the branch's per-head logit c (heads,)."""
+        return (s.reshape(-1, self.nheads, *s.shape[1:])
+                + c.to(s.dtype).view(1, -1, 1, 1)).reshape(s.shape)
+
+    def _offset_lses(self, lses):
+        """The fused branches' log-sum-exps with each guide branch's logit added: a constant
+        on every score of a branch is a constant on its log-sum-exp, so the joint simplex of
+        `merge_joint` is the offset one exactly, with no kernel change."""
+        if self.guide_logit is None:
+            return lses
+        self._check_logit_branches(len(lses) - 1)
+        out = [lses[0]]
+        for l, c in zip(lses[1:], self.guide_logit):
+            out.append((l.reshape(-1, self.nheads, l.shape[-1])
+                        + c.to(l.dtype).view(1, -1, 1)).reshape(l.shape))
+        return out
+
     def _build_adjacencies(self, z, guides, sigma):
         """`(Phi, [Omega_g])`, normalised jointly or independently."""
         q, k_self, k_guides = self._project_qk(z, guides, sigma)
@@ -732,7 +778,7 @@ class GuidedGroupThreshold(GroupThreshold):
 
         return self._gather_adjacencies(q, k_self, k_guides, tuple(z.shape[-2:]))
 
-    def _gather_adjacencies(self, q, k_self, k_guides, spatial):
+    def _gather_adjacencies(self, q, k_self, k_guides, spatial, offsets=True):
         qh = self._to_heads(q)
         s_phi, col_phi, crow_phi = circulant_similarity_window(
             self.self_sim, qh, self._to_heads(k_self), self.window)
@@ -748,6 +794,10 @@ class GuidedGroupThreshold(GroupThreshold):
         if self.joint_softmax:
             # `CircAtt.joint_softmax(S_Phi, S_Omega_1, ...)`: one simplex over
             # the concatenated neighbour axis, split back afterwards.
+            if offsets and self.guide_logit is not None:
+                self._check_logit_branches(len(branches))
+                branches = [(self._offset_scores(b[0], c),) + tuple(b[1:])
+                            for b, c in zip(branches, self.guide_logit)]
             sizes = [s_phi.shape[-1]] + [b[0].shape[-1] for b in branches]
             cat = torch.cat([s_phi] + [b[0] for b in branches], dim=-1)
             parts = torch.split(F.softmax(cat, dim=-1), sizes, dim=-1)
@@ -869,7 +919,8 @@ class GuidedGroupThreshold(GroupThreshold):
             self._check_fused_joint(z.new_empty(
                 0, dtype=torch.complex128 if z.dtype == torch.float64 else torch.complex64))
             xi_a = compile_glue.compiled(_glue_envelope_post)(
-                e_self, outs, [Phi._lse] + [Om._lse for Om in Omegas], self.nheads, self.eps)
+                e_self, outs, self._offset_lses([Phi._lse] + [Om._lse for Om in Omegas]),
+                self.nheads, self.eps)
             xi = self.beta_apply(xi_a)                  # the anchor: in _scale_planar_code
             return self._scale_planar_code(z, xi, self.tau(sigma, ref=z), dual), cache
 
@@ -882,7 +933,8 @@ class GuidedGroupThreshold(GroupThreshold):
             self._check_fused_joint(z if not planar else z.new_empty(
                 0, dtype=torch.complex128 if z.dtype == torch.float64 else torch.complex64))
             energy = merge_joint([e_self] + terms,
-                                 [Phi._lse] + [Om._lse for Om in Omegas], self.nheads)
+                                 self._offset_lses([Phi._lse] + [Om._lse for Om in Omegas]),
+                                 self.nheads)
         else:
             e_guide = None
             for term in terms:
@@ -950,7 +1002,7 @@ class GuidedGroupThreshold(GroupThreshold):
         outs = [self.apply_gamma(A, v) for A, v in zip(branches, vals)]
         fused = merge_joint(outs, [A._lse for A in branches], self.nheads)
 
-        Phi, Omegas = self._gather_adjacencies(q, k_self, k_guides, (n, n))
+        Phi, Omegas = self._gather_adjacencies(q, k_self, k_guides, (n, n), offsets=False)
         want = self.apply_gamma(Phi, vals[0]) + self.apply_gamma(Omegas[0], vals[1])
         err = float((fused - want).abs().max() / want.abs().max().clamp_min(1e-30))
         if not err < tol:
@@ -990,7 +1042,9 @@ class GuidedGroupThreshold(GroupThreshold):
     def extra_repr(self):
         return (f"{super().extra_repr()}, guide_window={self.guide_window}, "
                 f"guide_blend={self.guide_blend}, separate_guide_w={self.separate_guide_w}, "
-                f"guide_key={self.guide_key}")
+                f"guide_key={self.guide_key}"
+                + ("" if self.guide_logit is None
+                   else f", guide_logits={self.guide_logit.shape[0]}"))
 
 
 class GuidedFenchelProx(nn.Module):

@@ -138,7 +138,9 @@ class JointLGGSNet(nn.Module):
         cols = side.abs().sum(dim=1, keepdim=True).sum(dim=-2, keepdim=True) > 0   # (B,1,1,W)
         return set_mask(E, cols.to(m.dtype).expand(-1, 1, side.shape[-2], -1))
 
-    def forward(self, y, E=None, sigma=None, guide=None, state=None):
+    def forward(self, y, E=None, sigma=None, guide=None, state=None, E_g=None):
+        """`E_g`: the guide's own operator (joint_recon's guide_smaps="online"); None builds it
+        from E with the side's sampled lines (`guide_operator`, the target's maps)."""
         if E is None or guide is None:
             raise ValueError("JointLGGSNet needs the operator E and the side k-space `guide`")
         if guide.dim() == 5:
@@ -148,7 +150,8 @@ class JointLGGSNet(nn.Module):
         if guide.shape != y.shape:
             raise ValueError(f"side k-space {tuple(guide.shape)} must match the main k-space "
                              f"{tuple(y.shape)}: the guide shares the target's coil maps")
-        E_g = self.guide_operator(E, guide)
+        if E_g is None:
+            E_g = self.guide_operator(E, guide)
         yt, Et, pt = kspace_pre_process(y, E, self.pad_stride)
         yg, Eg, pg = kspace_pre_process(guide, E_g, self.pad_stride)
         Y = torch.cat([yt, yg], dim=1)
