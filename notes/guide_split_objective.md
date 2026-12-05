@@ -263,3 +263,20 @@ alongside x, which TGVN does not do.
   - Expect about 1.49× LGGS per step, against 1.22× at gate_dK 5.
   - gate_dK None (untied per-layer gates, also rebuilt every layer) is the other variant, if tying
     turns out to matter.
+
+## Symmetric keys for joint recon (2026-12-05)
+
+In joint recon both images are degraded, so the guide alone should not key R(s). At 20k steps the
+joint runs led TGVN at g2 (+0.23 dB) and tied it at g4, but the lead was shrinking. The 4x guide
+recon was flattening near 29 dB, and the validation guide has no k-space centre line, yet that guide
+decided which pixels the latent pooled over.
+
+- **`sym_keys`**: R(s) gets two 15×15 key branches under the one joint softmax.
+  - Target: Wh_t A_t x̄. Guide: Wh_g A_g ḡ.
+  - Both already live in the latent, so they share W_phi and W_alpha.
+- **Cold start**: s₀ = ½(Wh_t A_t x₀ + Wh_g A_g g₀), instead of the zero-filled guide's projection.
+- **Not changed**: the residual clips. They hold what the other contrast does not explain, so keying
+  their grouping on the other contrast would undo the split. It would also add two 169-channel
+  attention proxes per layer.
+- **Cell**: `guide_split_joint_sym`, which is guide_split_joint plus sym_keys. Run it at g2/g4 next to
+  guide_split_joint and TGVN.

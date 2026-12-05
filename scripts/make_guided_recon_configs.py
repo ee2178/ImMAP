@@ -631,6 +631,16 @@ MODELS["guide_split_joint"] = dict(
     _GS_JOINT_BASE, task="joint_recon",
     model=dict(type="GuideSplit", params=dict(_GS_JOINT_BASE["model"]["params"], joint=True)),
     training=dict(_GS_JOINT_BASE.get("training") or {}, guide_loss_weight=1.0))
+# SYMMETRIC JOINT GUIDE-SPLIT (2026-12-05): in joint recon both images are degraded, so the guide
+# alone should not key the latent's group threshold. sym_keys: R(s) pools over TWO 15x15 branches,
+# keyed on the target (Wh_t A_t x) and on the guide (Wh_g A_g g), under one joint softmax, and s
+# starts at the mean of the two projections instead of the zero-filled guide's. The residual clips
+# stay plain (they hold what the other contrast does not explain). guide_split_joint otherwise.
+#     MODELS="guide_split_joint_sym" GUIDE_ACCELS="2 4" SUPPORT_MASK=1 \
+#         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
+MODELS["guide_split_joint_sym"] = dict(MODELS["guide_split_joint"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_joint"]["model"]["params"],
+                                   sym_keys=True)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],

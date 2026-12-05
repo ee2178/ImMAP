@@ -39,6 +39,9 @@ k_Mh None keys the gate on s itself (the latent is already small); only the quer
 R(s): LGGS's GUIDED GROUP THRESHOLD (models/guided_prox.py), on the latent's dual: s's group
 energies pooled over a self window (1x1, as LGGS) and a guide window (15x15) whose keys come from
 the guide projected into the latent, v = Wh_g A_g w. Its W's are shared by every layer (as LGGS).
+SYMMETRIC KEYS (`sym_keys`, joint recon, 2026-12-05): both images are degraded there, so neither
+should key R(s) alone -- a second 15x15 branch keyed on the target, Wh_t A_t x, joins the guide's
+under the one joint softmax, and s starts at the mean of the two projections.
 
 PER-SCAN CONTRAST CALIBRATION (`acs_cal`, optional): h_t = the RATIO-IMAGE GAIN of the guide onto
 the target fitted on this measurement's ACS band (models/contrast_transfer.py::local_gain on
@@ -58,9 +61,9 @@ One sweep (Chambolle-Pock on L u = (A_t x - K_t s, A_g g - K_g s, s)):
 
 Cold start from the NCSR end: s = Wh_g A_g g (= A_g g at init), each dual the prox of its argument.
 
-Scope: one guide; joint recon takes (y_g, E_g) explicitly (the training loop's wiring -- the
-guide's operator from the side k-space, as JointLGGS -- is not written). The trainer's guided
-recon runs it as any guided net: forward(y, guide, E, sigma) -> (x_hat, state).
+Scope: one guide. Guided recon runs it as any guided net: forward(y, guide, E, sigma) ->
+(x_hat, state). Joint recon (training/joint_recon.py) hands it the side k-space as `guide` (the
+guide's operator built as JointLGGS's) and gets (x_hat, {"guide_recon": g_hat, "state": state}).
 """
 
 from __future__ import annotations
@@ -232,8 +235,13 @@ class GuideSplitLayer(nn.Module):
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
-                 direct=False):
+                 direct=False, sym_keys=False):
         super().__init__()
+        # sym_keys (2026-12-05; joint recon): R(s) keyed on BOTH images -- two guide branches,
+        # Wh_t A_t x_bar and Wh_g A_g g_bar, under the one joint softmax -- and the cold start
+        # s0 = (Wh_t A_t x0 + Wh_g A_g g0) / 2. Off: the guide alone keys R(s) and seeds s (the
+        # guided design, where g is the fully-sampled guide)
+        self.sym_keys = bool(sym_keys)
         # direct (2026-12-04): no 1x1 maps -- A_t and A_g analyse straight into the shared
         # latent (M = Ms), K s = a (.) s: one code for both contrasts, two dictionaries (coupled
         # dictionary learning), the gate the only per-pixel departure from the guide
@@ -432,6 +440,11 @@ class GuideSplitLayer(nn.Module):
         x, Ax = y_t, self.A_t(y_t)
         Ag = self.A_g(g) if Ag is None else Ag
         s = _w(self.Wh_g, Ag)
+        keys = [s]                                                   # v = Wh_g A_g g = s here
+        if self.sym_keys:
+            st = _w(self.Wh_t, Ax)
+            keys = [st, s]
+            s = 0.5 * (st + s)
         a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
         if self.gate_dK is not None and cache is not None:
             cache["gate"], cache["gate_n"] = (a_t, a_g), 1
@@ -439,7 +452,7 @@ class GuideSplitLayer(nn.Module):
         z_t = self._dual_update(self.prox_t, torch.zeros_like(Ax), Ax, self.W_t, a_t, s, sigma,
                                 he)
         z_g = self._dual_update(self.prox_g, torch.zeros_like(Ag), Ag, self.W_g, a_g, s, sigma)
-        z_s, cache = self.prox_s(s, [s], sigma, cache)              # v = Wh_g A_g g = s here
+        z_s, cache = self.prox_s(s, keys, sigma, cache)
         return (x, g, s, z_t, z_g, z_s), cache
 
     def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None,
@@ -472,8 +485,10 @@ class GuideSplitLayer(nn.Module):
             v = [_w(self.Wh_g, Ag_bar)]
         else:
             Ag_bar, v = Ag, [_w(self.Wh_g, Ag)]
-        z_t = self._dual_update(self.prox_t, z_t, self.A_t(x_bar), self.W_t, a_t, s_bar, sigma,
-                                he)
+        Ax_bar = self.A_t(x_bar)
+        if self.sym_keys:
+            v = [_w(self.Wh_t, Ax_bar)] + v                  # the target keys R(s) too
+        z_t = self._dual_update(self.prox_t, z_t, Ax_bar, self.W_t, a_t, s_bar, sigma, he)
         z_g = self._dual_update(self.prox_g, z_g, Ag_bar, self.W_g, a_g, s_bar, sigma)
         z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
         return (x_new, g_new, s_new, z_t, z_g, z_s), cache
@@ -513,7 +528,7 @@ class GuideSplitNet(nn.Module):
                  attn_backend="gather", triton_materialize=False, qk_init="torch",
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
-                 zero_mean_analysis=False, direct=False, tie_A_g=False):
+                 zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -537,7 +552,8 @@ class GuideSplitNet(nn.Module):
                                 lam_s0=lam_s0, tau0=tau0, tau_s0=tau_s0, theta0=theta0,
                                 degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
                                 k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
-                                zero_mean_analysis=zero_mean_analysis, direct=direct)
+                                zero_mean_analysis=zero_mean_analysis, direct=direct,
+                                sym_keys=sym_keys)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
@@ -697,4 +713,5 @@ class GuideSplitNet(nn.Module):
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
+                f"sym_keys={L.sym_keys}, "
                 f"params={n}")

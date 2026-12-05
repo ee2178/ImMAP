@@ -179,7 +179,8 @@ def test_planar_compiled_matches_complex():
     cases = [(dict(SMALL, k_Mh=None, k_heads=2, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
              (dict(SMALL, Ms=4, k_Mh=None, acs_cal=dict(acs_lines=4, sigma=3.0)), False),
              (dict(SMALL, Ms=4, k_Mh=None, gate_dK=2), False),
-             (dict(SMALL, Ms=6), True)]
+             (dict(SMALL, Ms=6), True),
+             (dict(SMALL, Ms=6, gate_dK=1, sym_keys=True), True)]
     for kws, joint in cases:
         (o0, g0), (o1, g1) = (_run(kws, p, joint) for p in (False, True))
         for a, b in zip(o0, o1):
@@ -332,6 +333,38 @@ def test_joint_side_kspace_matches_explicit():
     x1, e1 = net(y, E=E, y_g=side, E_g=JointLGGSNet.guide_operator(E, side))
     assert torch.allclose(x0, x1) and torch.allclose(e0["guide_recon"], e1["guide_recon"])
     assert e0["guide_recon"].shape == g_gt.shape
+
+
+def test_symmetric_keys():
+    """sym_keys: R(s) takes two key maps, the target's Wh_t A_t x and the guide's Wh_g A_g g, and
+    the cold start is their mean. Gradients reach Wh_t through the keys; off, the net is as
+    before (the prox sees the guide's keys only)."""
+    E_t, E_g = operator(seed=0), operator(seed=1)
+    x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y_t, y_g = E_t.forward(x_gt), E_g.forward(g_gt)
+    seen = []
+    outs = {}
+    for sym in (False, True):
+        torch.manual_seed(3)
+        net = GuideSplitNet(K=3, Ms=6, joint=True, sym_keys=sym, **SMALL)
+        L0 = net.layers[0]
+        orig = L0.prox_s.forward
+        L0.prox_s.forward = lambda z, v, *a, **k: (seen.append((sym, len(v))), orig(z, v, *a, **k))[1]
+        x_hat, extra = net(y_t, E=E_t, y_g=y_g, E_g=E_g)
+        outs[sym] = x_hat.detach()
+        if sym:
+            yt, _, _, _ = net._pre(y_t, E_t)
+            ygt, _, _, _ = net._pre(y_g, E_g)
+            st = L0.Wh_t(L0.A_t(yt))
+            sg = L0.Wh_g(L0.A_g(ygt))
+            s0, _ = L0.cold_start(yt, ygt, None, None, {})
+            assert torch.allclose(s0[2], 0.5 * (st + sg), atol=1e-6)
+            loss = (x_hat - x_gt).abs().pow(2).mean() + (extra["guide_recon"] - g_gt).abs().pow(2).mean()
+            loss.backward()
+            # (the last layer's latent update reaches no output, so its Wh_t has no gradient)
+            _check_grads(net, ["layers.0.Wh_t.conv_real.weight", "layers.1.Wh_t.conv_real.weight"])
+    assert {n for sym, n in seen if not sym} == {1} and {n for sym, n in seen if sym} == {2}, seen
+    assert not torch.allclose(outs[False], outs[True])
 
 
 def test_guided_ignores_guide_measurement_args():
