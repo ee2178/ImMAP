@@ -337,7 +337,7 @@ def test_joint_side_kspace_matches_explicit():
 
 def test_symmetric_keys():
     """sym_keys: R(s) takes two key maps, the target's Wh_t A_t x and the guide's Wh_g A_g g, and
-    the cold start is their mean. Gradients reach Wh_t through the keys; off, the net is as
+    the cold start is their learned per-channel combination (s0_mix, 1/2 each at init). Gradients reach Wh_t through the keys; off, the net is as
     before (the prox sees the guide's keys only)."""
     E_t, E_g = operator(seed=0), operator(seed=1)
     x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
@@ -357,12 +357,19 @@ def test_symmetric_keys():
             ygt, _, _, _ = net._pre(y_g, E_g)
             st = L0.Wh_t(L0.A_t(yt))
             sg = L0.Wh_g(L0.A_g(ygt))
-            s0, _ = L0.cold_start(yt, ygt, None, None, {})
-            assert torch.allclose(s0[2], 0.5 * (st + sg), atol=1e-6)
+            s0, _ = L0.cold_start(yt, ygt, None, None, {}, mix=net.s0_mix)
+            assert torch.allclose(s0[2], 0.5 * (st + sg), atol=1e-6)      # 1/2, 1/2 at init
+            mix = torch.stack([torch.linspace(0.1, 0.9, 6), torch.linspace(1.2, -0.3, 6)])
+            s1, _ = L0.cold_start(yt, ygt, None, None, {}, mix=mix)
+            ref = mix[0].view(1, -1, 1, 1) * st + mix[1].view(1, -1, 1, 1) * sg
+            assert torch.allclose(s1[2], ref, atol=1e-6)
             loss = (x_hat - x_gt).abs().pow(2).mean() + (extra["guide_recon"] - g_gt).abs().pow(2).mean()
             loss.backward()
             # (the last layer's latent update reaches no output, so its Wh_t has no gradient)
-            _check_grads(net, ["layers.0.Wh_t.conv_real.weight", "layers.1.Wh_t.conv_real.weight"])
+            _check_grads(net, ["layers.0.Wh_t.conv_real.weight", "layers.1.Wh_t.conv_real.weight",
+                               "s0_mix"])
+        else:
+            assert net.s0_mix is None
     assert {n for sym, n in seen if not sym} == {1} and {n for sym, n in seen if sym} == {2}, seen
     assert not torch.allclose(outs[False], outs[True])
 

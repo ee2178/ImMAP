@@ -41,7 +41,8 @@ energies pooled over a self window (1x1, as LGGS) and a guide window (15x15) who
 the guide projected into the latent, v = Wh_g A_g w. Its W's are shared by every layer (as LGGS).
 SYMMETRIC KEYS (`sym_keys`, joint recon, 2026-12-05): both images are degraded there, so neither
 should key R(s) alone -- a second 15x15 branch keyed on the target, Wh_t A_t x, joins the guide's
-under the one joint softmax, and s starts at the mean of the two projections.
+under the one joint softmax, and s starts at a LEARNED per-channel combination of the two
+projections (s0_mix, 1/2 and 1/2 at init: how far each image is trusted at the start).
 
 PER-SCAN CONTRAST CALIBRATION (`acs_cal`, optional): h_t = the RATIO-IMAGE GAIN of the guide onto
 the target fitted on this measurement's ACS band (models/contrast_transfer.py::local_gain on
@@ -238,9 +239,10 @@ class GuideSplitLayer(nn.Module):
                  direct=False, sym_keys=False):
         super().__init__()
         # sym_keys (2026-12-05; joint recon): R(s) keyed on BOTH images -- two guide branches,
-        # Wh_t A_t x_bar and Wh_g A_g g_bar, under the one joint softmax -- and the cold start
-        # s0 = (Wh_t A_t x0 + Wh_g A_g g0) / 2. Off: the guide alone keys R(s) and seeds s (the
-        # guided design, where g is the fully-sampled guide)
+        # Wh_t A_t x_bar and Wh_g A_g g_bar, under the one joint softmax -- and the cold start a
+        # learned per-channel combination of Wh_t A_t x0 and Wh_g A_g g0 (GuideSplitNet.s0_mix,
+        # 1/2 and 1/2 at init). Off: the guide alone keys R(s) and seeds s (the guided design,
+        # where g is the fully-sampled guide)
         self.sym_keys = bool(sym_keys)
         # direct (2026-12-04): no 1x1 maps -- A_t and A_g analyse straight into the shared
         # latent (M = Ms), K s = a (.) s: one code for both contrasts, two dictionaries (coupled
@@ -436,7 +438,9 @@ class GuideSplitLayer(nn.Module):
         return [_w(self.Wh_g, self.A_g(g))]
 
     # -- forward ------------------------------------------------------------------------------
-    def cold_start(self, y_t, g, sigma=None, h=None, cache=None, Ag=None):
+    def cold_start(self, y_t, g, sigma=None, h=None, cache=None, Ag=None, mix=None):
+        """`mix` (sym_keys): (2, Ms) real weights, s0 = mix[0] Wh_t A_t x0 + mix[1] Wh_g A_g g0
+        per latent channel (GuideSplitNet.s0_mix, learned); None = (1/2, 1/2)."""
         x, Ax = y_t, self.A_t(y_t)
         Ag = self.A_g(g) if Ag is None else Ag
         s = _w(self.Wh_g, Ag)
@@ -444,7 +448,11 @@ class GuideSplitLayer(nn.Module):
         if self.sym_keys:
             st = _w(self.Wh_t, Ax)
             keys = [st, s]
-            s = 0.5 * (st + s)
+            if mix is None:
+                s = 0.5 * (st + s)
+            else:
+                at, ag = (_per_channel(m.view(1, -1, 1, 1), s) for m in mix)
+                s = at * st + ag * s
         a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
         if self.gate_dK is not None and cache is not None:
             cache["gate"], cache["gate_n"] = (a_t, a_g), 1
@@ -563,6 +571,11 @@ class GuideSplitNet(nn.Module):
         if self.tie_A_g:
             for layer in self.layers[1:]:
                 layer.A_g = self.layers[0].A_g
+        # sym_keys: how much the cold-start latent takes from each image, per latent channel --
+        # s0 = s0_mix[0] Wh_t A_t x0 + s0_mix[1] Wh_g A_g g0, real and unconstrained (it can also
+        # rescale), 1/2 and 1/2 at init. The first layer's cold start is the only user.
+        self.s0_mix = (nn.Parameter(torch.full((2, proto.Ms), 0.5)) if proto.sym_keys
+                       else None)
         if gate_dK is not None:
             # a gate built on one layer serves the next gate_dK - 1: one set of gate weights for
             # the net (as LGGS's tied W's), else most layers' gates would never be used
@@ -654,7 +667,8 @@ class GuideSplitNet(nn.Module):
         # tied A_g, guided: the guide's codes once for the whole net
         Ag = self.layers[0].A_g(g0) if (self.tie_A_g and not self.joint) else None
         if state is None:
-            state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache, Ag=Ag)
+            state, cache = self.layers[0].cold_start(y_t, g0, sigma, h, cache, Ag=Ag,
+                                                     mix=self.s0_mix)
         ck = self.checkpoint_layers and torch.is_grad_enabled()
         for layer in self.layers:
             if ck:

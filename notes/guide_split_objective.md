@@ -274,7 +274,11 @@ decided which pixels the latent pooled over.
 - **`sym_keys`**: R(s) gets two 15×15 key branches under the one joint softmax.
   - Target: Wh_t A_t x̄. Guide: Wh_g A_g ḡ.
   - Both already live in the latent, so they share W_phi and W_alpha.
-- **Cold start**: s₀ = ½(Wh_t A_t x₀ + Wh_g A_g g₀), instead of the zero-filled guide's projection.
+- **Cold start**: s₀ = a_t ⊙ Wh_t A_t x₀ + a_g ⊙ Wh_g A_g g₀, instead of the zero-filled guide's
+  projection. a_t and a_g are learned real weights per latent channel (`s0_mix`), both ½ at init, so
+  each latent direction learns how far to trust each image at the start, and its scale.
+- **Cost**: 0.624 against 0.553 s/step for guide_split_joint (+13%), A100, K 30, 640×368. Peak
+  memory 31.4 GB against 27.0.
 - **Not changed**: the residual clips. They hold what the other contrast does not explain, so keying
   their grouping on the other contrast would undo the split. It would also add two 169-channel
   attention proxes per layer.
