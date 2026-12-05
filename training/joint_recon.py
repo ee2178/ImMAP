@@ -37,6 +37,7 @@ from training.forward_op import fixed_val_subset
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
 from training.recon import _guide, _unpack, get_mask
+from visualization.wandb_image import wandb_image
 
 BESTVAL_CKPT = "net_bestval.ckpt"
 
@@ -242,7 +243,9 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
     if wandb:
         log = {f"val/{k}": v for k, v in res.items()}
         if panel is not None and hasattr(wandb, "Image"):
-            log["val/recon_example"] = wandb.Image(
+            # wandb_image: wandb >= 0.29 no longer scales a [0, 1] float panel to 0..255 -- a
+            # bare wandb.Image logged these panels black (2026-12-05)
+            log["val/recon_example"] = wandb_image(
                 np.clip(panel, 0, 1),
                 caption=f"epoch {epoch} | top: target zero-filled | recon | ground truth; "
                         f"bottom: guide zero-filled | recon | fully sampled")

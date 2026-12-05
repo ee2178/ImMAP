@@ -36,6 +36,7 @@ import torch
 from training.common import get_lr, save_ckpt
 from training.forward_op import fixed_val_subset
 from training.metrics import compute_metrics
+from visualization.wandb_image import wandb_image
 
 LOSSES = ("l1", "mse")
 LOSS_ON = ("mag", "complex")
@@ -218,7 +219,8 @@ def _validate(net, loader, device, meas, noise_std, seed, metric_range, loss_typ
     if wandb:
         log = {f"val/{k}": v for k, v in res.items()}
         if panel is not None and hasattr(wandb, "Image"):
-            log["val/example"] = wandb.Image(np.flipud(np.clip(panel, 0, 1)),
+            # wandb_image, not wandb.Image: wandb >= 0.29 logs a [0, 1] float panel black
+            log["val/example"] = wandb_image(np.flipud(np.clip(panel, 0, 1)),
                                              caption="guide | transfer | target | |error| x5")
         wandb.log(log, step=global_step)
     return res

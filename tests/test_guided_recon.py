@@ -1640,7 +1640,10 @@ def test_train_joint_recon_end_to_end():
         osm.online_smaps = lambda y, mask, **kw: torch.full_like(y, C ** -0.5)  # no LAPACK here
         try:
             net = _joint_net()
+            import training.joint_recon as jr
+            jr.wandb_image = _raw_image             # keep the panel, as the recon loops' tests do
             wb = FakeWandb()
+            wb.Image = None                         # the loop logs a panel only when wandb has Image
             train_joint_recon(net, torch.optim.Adam(net.parameters(), lr=1e-4), None, "cpu",
                               loader(), loader(), wandb=wb, num_epochs=1, steps_per_epoch=2,
                               val_every_epochs=1, R=4, acs_lines=4, online_smaps="espirit",
@@ -1675,6 +1678,11 @@ def test_train_joint_recon_end_to_end():
             assert k in logged, k
         assert os.path.exists(os.path.join(d, "net.ckpt"))
         assert os.path.exists(os.path.join(d, "net_bestval.ckpt"))
+        # the val panel goes through wandb_image: in [0, 1] it must come out 0..255 (wandb >= 0.29
+        # casts floats straight to uint8, which logged it black)
+        from visualization.wandb_image import to_uint8_image
+        panel, caption = wb.last("val/recon_example")
+        assert "guide" in caption and to_uint8_image(panel).max() > 1
 
 
 def test_loader_volumes_filter():
