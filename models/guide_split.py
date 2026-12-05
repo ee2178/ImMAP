@@ -37,10 +37,11 @@ Only what fits in Ms directions can be shared; the rest of each contrast is its 
 k_Mh None keys the gate on s itself (the latent is already small); only the query is projected.
 
 R(s): LGGS's GUIDED GROUP THRESHOLD (models/guided_prox.py), on the latent's dual: s's group
-energies pooled over a self window (1x1, as LGGS) and a guide window (15x15) whose keys come from
+energies pooled over a self window (1x1, as LGGS) and a guide window (`guide_window`: 3x3 at the
+DualCDL settings every current cell uses, 15x15 in the first cells) whose keys come from
 the guide projected into the latent, v = Wh_g A_g w. Its W's are shared by every layer (as LGGS).
 SYMMETRIC KEYS (`sym_keys`, joint recon, 2026-12-05): both images are degraded there, so neither
-should key R(s) alone -- a second 15x15 branch keyed on the target, Wh_t A_t x, joins the guide's
+should key R(s) alone -- a second guide-window branch keyed on the target, Wh_t A_t x, joins the guide's
 under the one joint softmax, and s starts at a LEARNED per-channel combination of the two
 projections (s0_mix, 1/2 and 1/2 at init: how far each image is trusted at the start).
 
@@ -529,6 +530,10 @@ class GuideSplitNet(nn.Module):
     guided = True
     guide_domain = "image"
 
+    # The constructor defaults are the FIRST cells' settings, not the current ones (the DualCDL
+    # settings, scripts/make_guided_recon_configs.py DUALCDL_LGGS, which every new cell sets
+    # explicitly). Leave them: the finished runs' saved configs omit these keys, so changing a
+    # default would rebuild those checkpoints as a different net at evaluation.
     def __init__(self, K=30, M=169, Ms=None, P=7, s=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, Mh=64, window=1, guide_window=15, joint_softmax=True,

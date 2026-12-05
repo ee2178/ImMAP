@@ -271,7 +271,7 @@ joint runs led TGVN at g2 (+0.23 dB) and tied it at g4, but the lead was shrinki
 recon was flattening near 29 dB, and the validation guide has no k-space centre line, yet that guide
 decided which pixels the latent pooled over.
 
-- **`sym_keys`**: R(s) gets two 15×15 key branches under the one joint softmax.
+- **`sym_keys`**: R(s) gets two guide-window key branches (3×3 at the DualCDL settings) under the one joint softmax.
   - Target: Wh_t A_t x̄. Guide: Wh_g A_g ḡ.
   - Both already live in the latent, so they share W_phi and W_alpha.
 - **Cold start**: s₀ = a_t ⊙ Wh_t A_t x₀ + a_g ⊙ Wh_g A_g g₀, instead of the zero-filled guide's

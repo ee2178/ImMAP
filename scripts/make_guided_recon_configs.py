@@ -574,6 +574,13 @@ for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
 # generated config gets it; a run resumes from its own saved config, so running cells keep theirs.
 ESPIRIT_SPEED = dict(espirit_method="fast", espirit_subspace="gram")
 
+# THE DEFAULT PRIOR SETTINGS (the user, 2026-12-05): every NEW LGGS / guide-split cell starts from
+# DUALCDL_LGGS -- 3x3 guide windows, Mh 16, the adjacency rebuilt every layer (dK 1, unblended),
+# complex-linear W_theta / W_phi / W_alpha (complex_proj), the anchor 0.25, zero-mean analysis
+# filters, spectral-norm init, theta0 1 -- i.e. derive from lggs_dualcdl or guide_split_ms32_dualcdl
+# (or set these keys explicitly). The older cells (lggs, guide_split, guide_split_ms32, ...) keep
+# their settings so their names still mean their finished runs; their configs leave some of these
+# keys to the model constructors' defaults, which is why those defaults are NOT changed.
 DUALCDL_LGGS = dict(guide_window=3, Mh=16, dK=1, adj_blend=False, qk_init="torch",
                     init_strategy="spectral_norm", theta0=1.0, anchor=0.25, complex_proj=True,
                     zero_mean_analysis=True)
@@ -632,9 +639,10 @@ MODELS["guide_split_joint"] = dict(
     model=dict(type="GuideSplit", params=dict(_GS_JOINT_BASE["model"]["params"], joint=True)),
     training=dict(_GS_JOINT_BASE.get("training") or {}, guide_loss_weight=1.0))
 # SYMMETRIC JOINT GUIDE-SPLIT (2026-12-05): in joint recon both images are degraded, so the guide
-# alone should not key the latent's group threshold. sym_keys: R(s) pools over TWO 15x15 branches,
-# keyed on the target (Wh_t A_t x) and on the guide (Wh_g A_g g), under one joint softmax, and s
-# starts at the mean of the two projections instead of the zero-filled guide's. The residual clips
+# alone should not key the latent's group threshold. sym_keys: R(s) pools over TWO guide-window
+# branches (3x3, the DualCDL settings), keyed on the target (Wh_t A_t x) and on the guide
+# (Wh_g A_g g), under one joint softmax, and s starts at a learned per-channel combination of the
+# two projections (s0_mix, 1/2 each at init), not the zero-filled guide's alone. The residual clips
 # stay plain (they hold what the other contrast does not explain). guide_split_joint otherwise.
 #     MODELS="guide_split_joint_sym" GUIDE_ACCELS="2 4" SUPPORT_MASK=1 \
 #         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
