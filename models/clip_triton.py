@@ -459,30 +459,61 @@ def _backward_impl(z, t4, tf, TN, g, eps, dual, block=1024):
         return _eager_backward(z, t4, g, eps, dual)
     B, M, HW = z.shape[0], z.shape[1] // 2, z.shape[2] * z.shape[3]
     nb = triton.cdiv(HW, block)
-    gz = torch.empty_like(z)
-    part = torch.empty(B * M * nb, device=z.device, dtype=torch.float32)
-    try:
+
+    def kernel(g):
+        gz = torch.empty_like(z)
+        part = torch.empty(B * M * nb, device=z.device, dtype=torch.float32)
         _prox_backward_planar[(B * M, nb)](
             z, tf, g, gz, part, HW, M, TN, M * HW, nb, float(eps),
             DUAL=bool(dual), BLOCK=block)
+        return gz, part.view(B, M, nb).sum(dim=2).view(B, M, 1, 1)
+
+    try:
+        gz, gt = kernel(g)
     except Exception as e:                                    # noqa: BLE001
         _disable(key, f"{type(e).__name__}: {e}")
         return _eager_backward(z, t4, g, eps, dual)
-    gt = part.view(B, M, nb).sum(dim=2).view(B, M, 1, 1)
     if key not in _STATE:
-        rz, rt = _eager_backward(z, t4, g, eps, dual)
-        # dL/dt is a sum of signed terms: measure its error against the size of
-        # what was summed, not against a total that may nearly cancel
-        _, re, im = _halves(z)
-        _, gr, gi = _halves(g)
-        mass = ((gr * re + gi * im).abs() / torch.hypot(re, im).clamp_min(eps)
-                ).sum(dim=(2, 3)).max()
-        ez, et = _rel_err(gz, rz, g.abs().max()), _rel_err(gt, rt, mass)
+        # checked with g zeroed at the ties (`_TIE`): both branches then give 0 there
+        gc = g.masked_fill(_tie_mask(z, t4, eps), 0.0)
+        kz, kt = kernel(gc)
+        rz, rt = _eager_backward(z, t4, gc, eps, dual)
+        ez, et = _backward_err(z, gc, eps, kz, kt, rz, rt)
         if not (ez < 1e-4 and et < 1e-4):
             _disable(key, f"max rel err dz {ez:.2e}, dt {et:.2e} against the eager formula")
-            return rz, rt
+            return _eager_backward(z, t4, g, eps, dual)
         _STATE[key] = True
     return gz, gt
+
+
+# |q - 1| within this of the kink is a TIE. There the kernel's sqrt and torch's
+# hypot can round to opposite sides of `q <= 1`, and the two branches' dL/dz
+# differ by g's radial part (dL/dt by its share) -- an O(|g|) gap, though each
+# is a valid subgradient of the clip. A dual that the previous layer clipped
+# and that got no update since (padding, a zero residual) sits at |z| = t
+# exactly, so real data has ties: on 2026-12-05 they disabled the kernel for a
+# whole run (guide_split_joint_R8_g2, dz 1.9e-1 at dt 4e-5). The self-check
+# therefore runs with g zeroed at the ties, where both branches give exactly 0,
+# and compares everything else strictly.
+_TIE = 1e-5
+
+
+def _tie_mask(z, t4, eps):
+    """Planar bool mask, z's shape: the complex entries with |t / |z| - 1| <= _TIE."""
+    pairs, re, im = _halves(z)
+    tie = ((t4 / torch.hypot(re, im).clamp_min(eps)) - 1.0).abs() <= _TIE
+    return tie.unsqueeze(1).expand_as(pairs).reshape(z.shape)
+
+
+def _backward_err(z, g, eps, gz, gt, rz, rt):
+    """`(ez, et)`: a backward's dL/dz and dL/dt against the eager formula's, relative. dL/dt is
+    a sum of signed terms, so its error is measured against the size of what was summed, not
+    against a total that may nearly cancel."""
+    _, re, im = _halves(z)
+    _, gr, gi = _halves(g)
+    mass = ((gr * re + gi * im).abs() / torch.hypot(re, im).clamp_min(eps)
+            ).sum(dim=(2, 3)).max()
+    return _rel_err(gz, rz, g.abs().max()), _rel_err(gt, rt, mass)
 
 
 class _PlanarProx(torch.autograd.Function):
