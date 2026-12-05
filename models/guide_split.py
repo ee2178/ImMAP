@@ -495,8 +495,10 @@ def tie_latent_prox_(layers):
 
 class GuideSplitNet(nn.Module):
     """K untied GuideSplitLayer sweeps. forward(y, guide, E, sigma) -> (x_hat, state), as
-    NCSRLPDSNet; joint recon instead passes the guide's measurement (y_g, E_g) and gets the guide's
-    reconstruction back too: (x_hat, state, g_hat).
+    NCSRLPDSNet. Joint (joint=True) reconstructs the guide too and returns
+    (x_hat, {"guide_recon": g_hat, "state": state}), training/joint_recon.py's contract. Its guide
+    is a measurement: either (y_g, E_g) explicitly, or `guide` = the side k-space (as
+    JointLGGSNet takes it: the target's coil maps, the mask read off the side's sampled columns).
 
     acs_cal: None, or {"acs_lines": int | None, "center_frac": float | None, "sigma": px,
     "eps": float} -- the per-scan PD -> PDFS gain h_t on the target's K (module docstring)."""
@@ -520,6 +522,8 @@ class GuideSplitNet(nn.Module):
         if preproc not in ("kspace", "image"):
             raise ValueError(f"preproc must be 'kspace' or 'image', got {preproc!r}")
         self.K, self.joint, self.preproc, self.pad_stride = int(K), bool(joint), preproc, int(s)
+        # joint: the loader hands over the side k-space itself (training/recon.py::_guide)
+        self.guide_domain = "kspace" if self.joint else "image"
         self.acs_cal = None if acs_cal is None else dict(acs_cal)
         prox_kws = dict(Mh=Mh, window=window, guide_window=guide_window,
                         joint_softmax=joint_softmax, sim_fun=sim_fun, dK=dK, nheads=nheads,
@@ -610,8 +614,11 @@ class GuideSplitNet(nn.Module):
             h_img = self._acs_gain(y, E, guide)           # before preprocessing replaces E
         y_t, E_t, params, post = self._pre(y, E)
         if self.joint:
+            if y_g is None and guide is not None:
+                y_g, E_g = self._side_measurement(guide, y, E)
             if y_g is None:
-                raise ValueError("a joint GuideSplitNet needs the guide's measurement y_g, E_g")
+                raise ValueError("a joint GuideSplitNet needs the guide's measurement: the side "
+                                 "k-space as `guide`, or y_g and E_g")
             yg_t, E_g, params_g, post_g = self._pre(y_g, E_g)
             g0 = yg_t
         else:
@@ -644,8 +651,22 @@ class GuideSplitNet(nn.Module):
             state = tuple(to_complex(t) for t in state)
         x_hat = post(state[0], params)
         if self.joint:
-            return x_hat, state, post_g(state[1], params_g)
+            return x_hat, {"guide_recon": post_g(state[1], params_g), "state": state}
         return x_hat, state
+
+    @staticmethod
+    def _side_measurement(side, y, E):
+        """(y_g, E_g) from the side k-space: E with its mask swapped for the side's sampled lines,
+        the same coil maps (JointLGGSNet.guide_operator)."""
+        from models.joint_lggs import JointLGGSNet
+        if side.dim() == 5:
+            if side.shape[1] != 1:
+                raise ValueError(f"joint GuideSplitNet takes one side scan, got {side.shape[1]}")
+            side = side[:, 0]
+        if side.shape != y.shape:
+            raise ValueError(f"side k-space {tuple(side.shape)} must match the main k-space "
+                             f"{tuple(y.shape)}: the guide shares the target's coil maps")
+        return side, JointLGGSNet.guide_operator(E, side)
 
     @staticmethod
     def planar_state_active():

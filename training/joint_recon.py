@@ -31,7 +31,8 @@ import torch
 
 from operators import FFT2D, Mask, Sense
 from operators.fourier import ifftc
-from training.common import embed_for_net, get_lr, prepare_measurement, save_ckpt
+from training.common import (apply_loss_mask, embed_for_net, get_lr, prepare_measurement,
+                             save_ckpt)
 from training.forward_op import fixed_val_subset
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
@@ -43,9 +44,9 @@ BESTVAL_CKPT = "net_bestval.ckpt"
 def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center_frac,
              adjust_accel, kspace_type, noise_std, noise_dist, online_smaps, online_smaps_kws,
              guide_R, guide_acs_lines, guide_mask_dist, guide_offset, generator=None):
-    """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf)."""
+    """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask)."""
     from physics.mask import resolve_acs_lines
-    kspace, smaps, image, _organ, pad_hw, side = _unpack(batch)
+    kspace, smaps, image, organ, pad_hw, side = _unpack(batch)
     if side is None or isinstance(side, dict):
         raise ValueError("joint_recon needs a paired loader with ONE side slice (guide_slices 1)")
     kspace, smaps, image = (t.to(device, non_blocking=True) for t in (kspace, smaps, image))
@@ -70,7 +71,8 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
     g_star = Sense(maps).adjoint(ifftc(side))                  # the full guide, operator maps
     g_zf = Sense(maps).adjoint(ifftc(side_guide)) if side_guide.dim() == 4 else None
     sigma = torch.as_tensor(sigma_n, device=device, dtype=torch.float32).reshape(-1, 1, 1, 1)
-    return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf
+    organ = organ.to(device, non_blocking=True)
+    return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf, organ
 
 
 def _run(net, y, E, T, sigma, side_guide):
@@ -96,7 +98,10 @@ def train_joint_recon(
     val_noise_std=0.0,
     val_seed=0,
     metric_range=1.0,                # PSNR/SSIM peak fixed at 1 (normalized data); "gt_max" per slice
-    use_organ_mask=False,            # accepted for the recon configs' keys; not used
+    # the loader's coil-sensitivity support, as recon's SUPPORT_MASK protocol: the loss and the
+    # val metrics of BOTH images on it (the guide is combined with the target's maps, so it
+    # shares the support)
+    use_organ_mask=False,
     backtrack_thresh=None,           # (train.py's resume contract; no backtracking here)
     backtrack_factor=0.9,
     backtrack_count=0,
@@ -111,8 +116,6 @@ def train_joint_recon(
 ):
     if whiten_kspace:
         raise NotImplementedError("joint_recon does not whiten")
-    if use_organ_mask:
-        raise NotImplementedError("joint_recon scores the full frame (use_organ_mask false)")
     if float(guide_loss_weight) < 0:
         raise ValueError(f"guide_loss_weight must be >= 0, got {guide_loss_weight}")
     loss_fn = LOSS_REGISTRY[loss_type]
@@ -146,12 +149,12 @@ def train_joint_recon(
             except StopIteration:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
-            y, E, T, sigma, sg, x_star, g_star, _, _ = _measure(
+            y, E, T, sigma, sg, x_star, g_star, _, _, organ = _measure(
                 batch, net, device, kspace_type=kspace_type, noise_std=noise_std,
                 guide_offset="random", **meas)
             x_hat, g_hat = _run(net, y, E, T, sigma, sg)
-            l_t = loss_fn(x_star, x_hat, sigma)
-            l_g = loss_fn(g_star, g_hat, sigma)
+            l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
+            l_g = loss_fn(*apply_loss_mask(g_star, g_hat, organ, use_organ_mask), sigma)
             loss = l_t + float(guide_loss_weight) * l_g
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -187,7 +190,7 @@ def train_joint_recon(
             val = _validate(net, val_loader, device,
                             dict(meas, kspace_type=val_kspace_type or kspace_type),
                             val_noise_std, val_seed, guide_val_offset, metric_range, wandb,
-                            global_step, epoch)
+                            global_step, epoch, use_organ_mask)
             print(f"[epoch {epoch}] val target PSNR {val['psnr']:.2f} dB (zf {val['zf_psnr']:.2f})"
                   f", guide PSNR {val['guide_psnr']:.2f} dB (zf {val['guide_zf_psnr']:.2f}) "
                   f"-- {time.time() - t_val:.0f}s")
@@ -205,7 +208,7 @@ def train_joint_recon(
 
 @torch.no_grad()
 def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_range, wandb,
-              global_step, epoch):
+              global_step, epoch, use_organ_mask=False):
     net.eval()
     gen = torch.Generator(device=device).manual_seed(int(seed or 0))
     keys = ("psnr", "ssim", "zf_psnr", "zf_ssim", "guide_psnr", "guide_ssim", "guide_zf_psnr",
@@ -213,7 +216,7 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
     acc = {k: 0.0 for k in keys}
     n, panel = 0, None
     for batch in loader:
-        y, E, T, sigma, sg, x_star, g_star, x_zf, g_zf = _measure(
+        y, E, T, sigma, sg, x_star, g_star, x_zf, g_zf, organ = _measure(
             batch, net, device, noise_std=noise_std, generator=gen, guide_offset=guide_offset,
             **meas)
         x_hat, g_hat = _run(net, y, E, T, sigma, sg)
@@ -222,7 +225,8 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
                               ("guide_", g_hat, g_star), ("guide_zf_", g_zf, g_star)):
             if est is None:
                 continue
-            m = compute_metrics(ref.abs(), est.abs(), data_range=metric_range)
+            m = compute_metrics(ref.abs(), est.abs(), data_range=metric_range,
+                                mask=organ if use_organ_mask else None)
             acc[pre + "psnr"] += float(m["psnr"]) * b
             acc[pre + "ssim"] += float(m["ssim"]) * b
         n += b

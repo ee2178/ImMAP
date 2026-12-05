@@ -1598,10 +1598,11 @@ def test_joint_lggs_cell_config():
     from models import build_model
     with tempfile.TemporaryDirectory() as out:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make_guided_recon_configs.py"),
-                        "--out", out, "--models", "joint_lggs", "lggs", "--guide-accels", "1", "8"],
+                        "--out", out, "--models", "joint_lggs", "lggs", "guide_split_joint",
+                        "--guide-accels", "1", "8"],
                        check=True, cwd=REPO, stdout=subprocess.DEVNULL)
         cfgs = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}.json")))
-                for n in ("joint_lggs_R8_g8", "lggs_R8_g8", "lggs_R8_g1")}
+                for n in ("joint_lggs_R8_g8", "lggs_R8_g8", "lggs_R8_g1", "guide_split_joint_R8_g8")}
     from training.joint_recon import train_joint_recon
     cfg = cfgs["joint_lggs_R8_g8"]
     assert cfg["model"]["type"] == "JointLGGS" and cfg["task"] == "joint_recon"
@@ -1610,11 +1611,15 @@ def test_joint_lggs_cell_config():
     assert cfgs["lggs_R8_g8"]["mri"]["guide_val_offset"] == 4
     assert "guide_val_offset" not in cfgs["lggs_R8_g1"]["mri"]        # fully sampled: no key
     params = inspect.signature(train_joint_recon).parameters
-    for block in ("training", "mri", "paths"):
-        for k in cfg[block]:
-            if block == "training" and k in TRAIN_PY_KEYS:
-                continue
-            assert k in params, f"{block}.{k} is not a train_joint_recon argument"
+    for c in (cfg, cfgs["guide_split_joint_R8_g8"]):
+        assert c["task"] == "joint_recon"
+        for block in ("training", "mri", "paths"):
+            for k in c[block]:
+                if block == "training" and k in TRAIN_PY_KEYS:
+                    continue
+                assert k in params, f"{block}.{k} is not a train_joint_recon argument"
+    gs = cfgs["guide_split_joint_R8_g8"]["model"]
+    assert gs["type"] == "GuideSplit" and gs["params"]["joint"] is True
     small = dict(cfg["model"]["params"], K=3, K0=1, M=8, P=3, Mh=4, window=3,
                  attn_backend="gather")
     net = build_model({"model": {"type": "JointLGGS", "params": small}})
@@ -1641,6 +1646,16 @@ def test_train_joint_recon_end_to_end():
                               val_every_epochs=1, R=4, acs_lines=4, online_smaps="espirit",
                               guide_R=4, guide_val_offset=2, guide_loss_weight=0.5,
                               noise_std=(0.0, 0.001), val_seed=0, save_dir=d)
+            # joint GuideSplit (the side k-space as its guide), loss and metrics on the support
+            from models.guide_split import GuideSplitNet
+            gs = GuideSplitNet(K=2, M=8, Ms=6, P=5, s=2, Mh=4, guide_window=5, k_Mh=4, joint=True)
+            wb_gs = FakeWandb()
+            train_joint_recon(gs, torch.optim.Adam(gs.parameters(), lr=1e-4), None, "cpu",
+                              loader(), loader(), wandb=wb_gs, num_epochs=1, steps_per_epoch=2,
+                              val_every_epochs=1, R=4, acs_lines=4, online_smaps="espirit",
+                              guide_R=4, guide_val_offset=2, use_organ_mask=True,
+                              noise_std=(0.0, 0.001), val_seed=0, save_dir=os.path.join(d, "gs"))
+            assert any("val/guide_psnr" in c for c in wb_gs.calls)
 
             class NoGuideRecon(torch.nn.Module):          # a net that reconstructs no guide
                 guided, guide_domain, pad_stride = True, "kspace", 1

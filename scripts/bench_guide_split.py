@@ -98,13 +98,19 @@ def time_step(name, K, args, device):
             x = torch.randn(args.batch, 1, args.H, args.W, dtype=torch.complex64, device=device)
             w = torch.randn_like(x)
             y = E.forward(x)
+            # a joint cell takes the guide's own k-space (R 4, the same maps) and returns its recon
+            joint = bool(block["params"].get("joint"))
+            guide = operator(args.H, args.W, args.coils, 4, device).forward(w) if joint else w
             for i in range(args.warmup + args.iters):
                 torch.cuda.synchronize()
                 t = time.perf_counter()
                 opt.zero_grad(set_to_none=True)
-                out = net(y, guide=w, E=E)
+                out = net(y, guide=guide, E=E)
                 xh = out[0] if isinstance(out, tuple) else out
-                (xh - x).abs().mean().backward()
+                loss = (xh - x).abs().mean()
+                if joint:
+                    loss = loss + (out[1]["guide_recon"] - w).abs().mean()
+                loss.backward()
                 opt.step()
                 torch.cuda.synchronize()
                 if i >= args.warmup:

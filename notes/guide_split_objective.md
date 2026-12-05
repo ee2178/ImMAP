@@ -233,3 +233,31 @@ fully sampled guide, s4_noise-vlow_supp.
   - There is no smoothness penalty; it is not a primal variable. h_g = 1.
 - **Speed**: the planar complex conv only. LGGS's planar_state and guided_compile are written for
   LGGSNet / NCSR-LPDS and don't apply here. Timing against LGGS: scripts/bench_guide_split.py.
+
+## Undersampled guides and gate refresh (2026-12-05)
+
+The fully sampled guide puts guide-split level with TGVN (slightly ahead). The case the objective
+was built for is an accelerated guide: the μ/2‖E_g g − y_g‖² term lets the net reconstruct g
+alongside x, which TGVN does not do.
+
+- **Joint mode under `joint_recon`**:
+  - `GuideSplitNet(joint=True)` sets `guide_domain = "kspace"`. The loader passes the guide's
+    undersampled side k-space as `guide`.
+  - E_g is the target's operator with the mask swapped for the side's sampled columns, the same
+    coil maps (as JointLGGSNet).
+  - It returns `(x_hat, {"guide_recon": g_hat, "state": state})`.
+  - The loss is l(x) + guide_loss_weight · l(g), with g scored against the fully sampled guide.
+  - `joint_recon` now honours `use_organ_mask`, so these cells sit on the same _supp protocol as
+    the guided ones. The guide uses the target's maps, so it has the same support.
+- **Cells**:
+  - `guide_split_joint` is guide_split_ms32_dualcdl with joint=True and guide_loss_weight 1.
+  - Its guided counterpart at the same guide_R is guide_split_ms32_dualcdl, given the zero-filled
+    guide.
+  - Run both at `GUIDE_ACCELS="2 4"`. TGVN's g2 configs already exist.
+- **Gate every layer**:
+  - `guide_split_ms32_gate1` and `guide_split_ms32_dualcdl_gate1` set gate_dK = 1. The gates are
+    rebuilt at every sweep, with their weights still tied, so the only change is the refresh rate
+    (DualCDL's dK 1, applied to K).
+  - Expect about 1.49× LGGS per step, against 1.22× at gate_dK 5.
+  - gate_dK None (untied per-layer gates, also rebuilt every layer) is the other variant, if tying
+    turns out to matter.

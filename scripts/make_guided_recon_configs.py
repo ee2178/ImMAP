@@ -601,6 +601,26 @@ MODELS["guide_split_ms32_dualcdl"] = dict(MODELS["guide_split_ms32"], model=dict
 MODELS["guide_split_direct64"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
     type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
                                    M=64, Ms=64, direct=True, tie_A_g=True)))
+# GATES REBUILT EVERY LAYER (2026-12-05): gate_dK 1 -- the gates formed afresh at every sweep from
+# that sweep's x, A_g g and s (DualCDL's dK 1, for K's gates), their weights still tied across
+# layers, so the cell differs from its base ONLY in how often the gates are rebuilt. Timed at the
+# untied every-layer gate's ~1.49x LGGS (vs 1.22x at gate_dK 5).
+#     MODELS="guide_split_ms32_gate1 guide_split_ms32_dualcdl_gate1" SUPPORT_MASK=1 #         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
+for _b in ("guide_split_ms32", "guide_split_ms32_dualcdl"):
+    MODELS[f"{_b}_gate1"] = dict(MODELS[_b], model=dict(
+        type="GuideSplit", params=dict(MODELS[_b]["model"]["params"], gate_dK=1)))
+# JOINT GUIDE-SPLIT (2026-12-05): the guide reconstructed too, from its OWN undersampled k-space
+# (joint=True: g a primal with its data term 1/2 ||E_g g - y_g||^2; E_g the target's coil maps on
+# the guide's lines), both images supervised (task "joint_recon": l(x) + guide_loss_weight l(g),
+# the guide against its fully-sampled scan). guide_split_ms32_dualcdl otherwise. Meant for an
+# ACCELERATED guide (--guide-accels 2 4 ...): its guided counterpart is guide_split_ms32_dualcdl at
+# the same guide_R, fed the zero-filled guide.
+#     MODELS="guide_split_ms32_dualcdl guide_split_joint" GUIDE_ACCELS="2 4" SUPPORT_MASK=1 #         sbatch --array=0-3 --export=ALL bigpurple/guided_recon_knee.sbatch
+MODELS["guide_split_joint"] = dict(
+    MODELS["guide_split_ms32_dualcdl"], task="joint_recon",
+    model=dict(type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
+                                              joint=True)),
+    training=dict(MODELS["guide_split_ms32_dualcdl"].get("training") or {}, guide_loss_weight=1.0))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],

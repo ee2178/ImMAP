@@ -161,7 +161,7 @@ def _run(net_kws, planar, joint=False, seed=5):
         w = torch.randn(1, 1, 32, 24, dtype=CF, generator=g)
         if joint:
             out = net(E_t.forward(x_gt), E=E_t, y_g=E_g.forward(w), E_g=E_g)
-            outs = (out[0], out[2])
+            outs = (out[0], out[1]["guide_recon"])
         else:
             outs = (net(E_t.forward(x_gt), guide=w, E=E_t)[0],)
         sum((o - t).abs().pow(2).mean() for o, t in zip(outs, (x_gt, w))).backward()
@@ -306,12 +306,32 @@ def test_joint_forward_backward():
     E_t, E_g = operator(seed=0), operator(seed=1)
     x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
     net = GuideSplitNet(K=3, Ms=6, joint=True, preproc="kspace", **SMALL)
-    x_hat, state, g_hat = net(E_t.forward(x_gt), E=E_t, y_g=E_g.forward(g_gt), E_g=E_g)
+    x_hat, extra = net(E_t.forward(x_gt), E=E_t, y_g=E_g.forward(g_gt), E_g=E_g)
+    g_hat = extra["guide_recon"]
     assert x_hat.shape == x_gt.shape and g_hat.shape == g_gt.shape
     loss = (x_hat - x_gt).abs().pow(2).mean() + (g_hat - g_gt).abs().pow(2).mean()
     loss.backward()
     _check_grads(net, ["layers.1.B_g.conv_real.weight", "layers.1.A_g.conv_real.weight",
                        "layers.0.W_g.conv_real.weight", "layers.1.A_t.conv_real.weight"])
+
+
+def test_joint_side_kspace_matches_explicit():
+    """joint_recon's wiring: `guide` = the side k-space (the target's maps, its own mask) gives
+    the same output as passing (y_g, E_g) explicitly; guide_domain says "kspace"."""
+    from models.joint_lggs import JointLGGSNet
+    E = operator(seed=0)
+    x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    gm = torch.zeros(1, 1, 32, 24)
+    gm[..., ::2] = 1.0                                     # the guide at R 2, no ACS
+    from operators import FFT2D, Mask
+    side = (Mask(gm) @ FFT2D() @ E.ops[-1]).forward(g_gt)       # E.ops[-1]: its Sense
+    net = GuideSplitNet(K=2, Ms=6, joint=True, **SMALL)
+    assert net.guide_domain == "kspace"
+    y = E.forward(x_gt)
+    x0, e0 = net(y, guide=side, E=E)
+    x1, e1 = net(y, E=E, y_g=side, E_g=JointLGGSNet.guide_operator(E, side))
+    assert torch.allclose(x0, x1) and torch.allclose(e0["guide_recon"], e1["guide_recon"])
+    assert e0["guide_recon"].shape == g_gt.shape
 
 
 def test_guided_ignores_guide_measurement_args():

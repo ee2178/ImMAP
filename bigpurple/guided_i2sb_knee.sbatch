@@ -74,7 +74,7 @@ mkdir -p bigpurple/logs
 die() { echo "[i2sb-knee] $*" >&2; exit 1; }
 
 GEN=(python scripts/make_guided_recon_configs.py --accels ${ACCELS} --models ${MODELS}
-     --guide-accels 1)
+     --guide-accels ${GUIDE_ACCELS:-1})   # GUIDE_ACCELS="2 4": accelerated guides, each model x each
 if [ "${SUPPORT_MASK:-}" = "1" ]; then
     GEN+=(--support-mask)       # loss + val metrics on the offline maps' support, the sampler's hard
 fi                              # support at inference; run tag _supp
