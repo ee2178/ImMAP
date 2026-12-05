@@ -599,7 +599,8 @@ MODELS["guide_split_ms32_dualcdl"] = dict(MODELS["guide_split_ms32"], model=dict
 # loses accuracy, an Ms ablation (direct at other widths) is the follow-up.
 # WIDTHS (2026-12-04): direct at 64, 121 (11^2) and 169 (LPDSNet's M) -- what the shared code's
 # width buys once the K maps are gone; at 169 the duals are as wide as ms32_dualcdl's.
-#     MODELS="guide_split_direct64 guide_split_direct121 guide_split_direct169" SUPPORT_MASK=1 #         sbatch --array=0-2 --export=ALL bigpurple/guided_recon_knee.sbatch
+#     MODELS="guide_split_direct64 guide_split_direct121 guide_split_direct169" SUPPORT_MASK=1 \
+#         sbatch --array=0-2 --export=ALL bigpurple/guided_recon_knee.sbatch
 # RESULT (2026-12-05): every direct width trains far below ms32_dualcdl -- the K maps (the 1x1
 # conv between the latent and each contrast's codes) matter; runs cancelled.
 GUIDE_SPLIT_DIRECT_WIDTHS = (64, 121, 169)
@@ -611,7 +612,8 @@ for _m in GUIDE_SPLIT_DIRECT_WIDTHS:
 # that sweep's x, A_g g and s (DualCDL's dK 1, for K's gates), their weights still tied across
 # layers, so the cell differs from its base ONLY in how often the gates are rebuilt. Timed at the
 # untied every-layer gate's ~1.49x LGGS (vs 1.22x at gate_dK 5).
-#     MODELS="guide_split_ms32_gate1 guide_split_ms32_dualcdl_gate1" SUPPORT_MASK=1 #         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
+#     MODELS="guide_split_ms32_gate1 guide_split_ms32_dualcdl_gate1" SUPPORT_MASK=1 \
+#         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
 for _b in ("guide_split_ms32", "guide_split_ms32_dualcdl"):
     MODELS[f"{_b}_gate1"] = dict(MODELS[_b], model=dict(
         type="GuideSplit", params=dict(MODELS[_b]["model"]["params"], gate_dK=1)))
@@ -622,7 +624,8 @@ for _b in ("guide_split_ms32", "guide_split_ms32_dualcdl"):
 # rebuilt every layer). Meant for an ACCELERATED guide (--guide-accels 2 4 ...): its guided
 # counterpart is guide_split_ms32_dualcdl_gate1 at the same guide_R, fed the zero-filled guide,
 # and TGVN's is tgvn_c6_ownmaps (the g1 reference on this protocol).
-#     MODELS="tgvn_c6_ownmaps guide_split_ms32_dualcdl_gate1 guide_split_joint" GUIDE_ACCELS="2 4" #         SUPPORT_MASK=1 sbatch --array=0-5 --export=ALL bigpurple/guided_recon_knee.sbatch
+#     MODELS="tgvn_c6_ownmaps guide_split_ms32_dualcdl_gate1 guide_split_joint" GUIDE_ACCELS="2 4" \
+#         SUPPORT_MASK=1 sbatch --array=0-5 --export=ALL bigpurple/guided_recon_knee.sbatch
 _GS_JOINT_BASE = MODELS["guide_split_ms32_dualcdl_gate1"]
 MODELS["guide_split_joint"] = dict(
     _GS_JOINT_BASE, task="joint_recon",
