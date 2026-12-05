@@ -1682,7 +1682,11 @@ def test_train_joint_recon_end_to_end():
         # casts floats straight to uint8, which logged it black)
         from visualization.wandb_image import to_uint8_image
         panel, caption = wb.last("val/recon_example")
-        assert "guide" in caption and to_uint8_image(panel).max() > 1
+        assert "guide recon" in caption and to_uint8_image(panel).max() > 1
+        gpanel, gcap = wb.last("val/guide_example")
+        assert "fully sampled" in gcap and "no ACS" in gcap and "R=4" in gcap
+        assert to_uint8_image(gpanel).max() > 1
+        assert panel_tiles((panel, caption))[0] == 5 and panel_tiles((gpanel, gcap))[0] == 4
 
 
 def test_loader_volumes_filter():

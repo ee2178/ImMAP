@@ -26,10 +26,10 @@ import math
 import os
 import time
 
-import numpy as np
 import torch
 
 from operators import FFT2D, Mask, Sense
+from physics.mask import resolve_acs_lines
 from operators.fourier import ifftc
 from training.common import (apply_loss_mask, embed_for_net, get_lr, prepare_measurement,
                              save_ckpt)
@@ -37,6 +37,7 @@ from training.forward_op import fixed_val_subset
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
 from training.recon import _guide, _unpack, get_mask
+from visualization.image import recon_panel
 from visualization.wandb_image import wandb_image
 
 BESTVAL_CKPT = "net_bestval.ckpt"
@@ -46,7 +47,6 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
              adjust_accel, kspace_type, noise_std, noise_dist, online_smaps, online_smaps_kws,
              guide_R, guide_acs_lines, guide_mask_dist, guide_offset, generator=None):
     """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask)."""
-    from physics.mask import resolve_acs_lines
     kspace, smaps, image, organ, pad_hw, side = _unpack(batch)
     if side is None or isinstance(side, dict):
         raise ValueError("joint_recon needs a paired loader with ONE side slice (guide_slices 1)")
@@ -207,6 +207,38 @@ def train_joint_recon(
     return net
 
 
+def _panels(x_star, x_hat, x_zf, g_star, g_hat, g_zf, mask, metric_range, epoch, meas):
+    """{"val/recon_example": (panel, caption), "val/guide_example": ...} of the first slice,
+    each [zero-filled | recon | reference | |residual| x4] as the recon loop draws it
+    (visualization/image.py::recon_panel), masked like the metrics. The target's panel ends with
+    the guide's reconstruction (own scale); the guide's panel is scored against the fully sampled
+    guide, its zero-filled tile the side scan as acquired (equispaced, no ACS)."""
+    def m(t):
+        return None if t is None else (t[:1] if mask is None else t[:1] * mask[:1])
+
+    out = {}
+    for key, ref, est, zf, extra, what in (
+            ("val/recon_example", x_star, x_hat, x_zf, [m(g_hat)], "target"),
+            ("val/guide_example", g_star, g_hat, g_zf, [], "guide")):
+        img, st = recon_panel(m(ref), m(est), zero_filled=m(zf), guides=extra)
+        s1 = compute_metrics(ref[:1].abs(), est[:1].abs(), data_range=metric_range,
+                             mask=None if mask is None else mask[:1])
+        if what == "guide":
+            R, nacs = meas["guide_R"], int(meas["guide_acs_lines"] or 0)
+        else:
+            R = meas["R"]
+            nacs = resolve_acs_lines(ref.shape[-1], meas["acs_lines"], meas["center_frac"])
+        acs = f"acs {nacs}" if nacs else "no ACS"
+        cap = (f"epoch {epoch} | {what}: zero-filled | recon | "
+               f"{'fully sampled' if what == 'guide' else 'ground truth'} | "
+               f"|residual| x{st['gain']:g}"
+               + (" | guide recon (own scale)" if extra else "") + "\n"
+               f"R={R:g} {acs} | this slice{' [organ mask]' if mask is not None else ''}: "
+               f"PSNR {float(s1['psnr']):.2f} dB, SSIM {float(s1['ssim']):.4f}")
+        out[key] = (img, cap)
+    return out
+
+
 @torch.no_grad()
 def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_range, wandb,
               global_step, epoch, use_organ_mask=False):
@@ -232,12 +264,8 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
             acc[pre + "ssim"] += float(m["ssim"]) * b
         n += b
         if panel is None:
-            ims = [v[0, 0].abs().float().cpu().numpy() for v in
-                   (x_zf, x_hat, x_star, g_zf if g_zf is not None else g_star, g_hat, g_star)]
-            sx, sg_ = max(ims[2].max(), 1e-12), max(ims[5].max(), 1e-12)
-            top = np.concatenate([ims[0] / sx, ims[1] / sx, ims[2] / sx], axis=1)
-            bot = np.concatenate([ims[3] / sg_, ims[4] / sg_, ims[5] / sg_], axis=1)
-            panel = np.concatenate([top, bot], axis=0)
+            panel = _panels(x_star, x_hat, x_zf, g_star, g_hat, g_zf,
+                            organ if use_organ_mask else None, metric_range, epoch, meas)
     net.train()
     res = {k: v / max(n, 1) for k, v in acc.items()}
     if wandb:
@@ -245,10 +273,8 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
         if panel is not None and hasattr(wandb, "Image"):
             # wandb_image: wandb >= 0.29 no longer scales a [0, 1] float panel to 0..255 -- a
             # bare wandb.Image logged these panels black (2026-12-05)
-            log["val/recon_example"] = wandb_image(
-                np.clip(panel, 0, 1),
-                caption=f"epoch {epoch} | top: target zero-filled | recon | ground truth; "
-                        f"bottom: guide zero-filled | recon | fully sampled")
+            for key, (img, cap) in panel.items():
+                log[key] = wandb_image(img, caption=cap)
         wandb.log(log, step=global_step)
     else:
         print("[VAL joint] " + " ".join(f"{k}={v:.4f}" for k, v in res.items()))
