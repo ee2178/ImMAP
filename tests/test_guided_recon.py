@@ -1600,13 +1600,13 @@ def test_joint_lggs_cell_config():
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make_guided_recon_configs.py"),
                         "--out", out, "--models", "joint_lggs", "lggs", "guide_split_joint",
                         "guide_split_joint_sym_glogit_gacs", "tgvn_c6_ownmaps_gacs",
-                        "--guide-accels", "1", "8"],
+                        "guide_split_joint_sym_glogit_gacs_walsh", "--guide-accels", "1", "8"],
                        check=True, cwd=REPO, stdout=subprocess.DEVNULL)
         cfgs = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}.json")))
                 for n in ("joint_lggs_R8_g8", "lggs_R8_g8", "lggs_R8_g1", "guide_split_joint_R8_g8",
                           "guide_split_joint_sym_glogit_gacs_R8_g8",
                           "guide_split_joint_sym_glogit_gacs_R8_g1",
-                          "tgvn_c6_ownmaps_gacs_R8_g8")}
+                          "tgvn_c6_ownmaps_gacs_R8_g8", "guide_split_joint_sym_glogit_gacs_walsh_R8_g8")}
     from training.joint_recon import train_joint_recon
     cfg = cfgs["joint_lggs_R8_g8"]
     assert cfg["model"]["type"] == "JointLGGS" and cfg["task"] == "joint_recon"
@@ -1623,8 +1623,13 @@ def test_joint_lggs_cell_config():
     assert tg["guide_acs_lines"] == 15 and "guide_smaps" not in tg
     g1 = cfgs["guide_split_joint_sym_glogit_gacs_R8_g1"]["mri"]      # fully sampled: no ACS key
     assert g1["guide_acs_lines"] == 0 and "guide_smaps" not in g1
+    # the Walsh ablation: the gacs cell with Walsh maps for the operator and the guide's own maps
+    gw = cfgs["guide_split_joint_sym_glogit_gacs_walsh_R8_g8"]
+    assert gw["mri"]["online_smaps"] == "walsh" and gw["mri"]["guide_smaps"] == "online"
+    assert gw["mri"]["online_smaps_kws"] == dict(walsh_ks=5, walsh_stride=2, window="box")
+    assert gl["mri"]["online_smaps"] == "espirit"
     params = inspect.signature(train_joint_recon).parameters
-    for c in (cfg, cfgs["guide_split_joint_R8_g8"], gl):
+    for c in (cfg, cfgs["guide_split_joint_R8_g8"], gl, gw):
         assert c["task"] == "joint_recon"
         for block in ("training", "mri", "paths"):
             for k in c[block]:

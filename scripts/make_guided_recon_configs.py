@@ -670,6 +670,20 @@ MODELS["guide_split_joint_sym_glogit"] = dict(MODELS["guide_split_joint_sym"], m
                                    guide_logit0=-4.0)))
 for _b in ("tgvn_c6_ownmaps", "guide_split_joint_sym", "guide_split_joint_sym_glogit"):
     MODELS[f"{_b}_gacs"] = dict(MODELS[_b], guide_acs=True)
+# WALSH MAPS (2026-12-05 ablation). The online ESPIRiT maps (15 lines, kernel 4) are too smooth
+# to follow the coil profile of small bright PDFS markers: the operator's map there is orthogonal
+# to the marker's coil vector (0% captured, the offline target's maps 89%), the marker cannot sit
+# at its own pixel and folds into the anatomy as a bright spot. Walsh (patch 5, stride 2, the box
+# window -- the Hamming taper blurs exactly that profile change) reads the local coil covariance
+# and follows it from the same 15 lines (.claude_bench/acs_sweep.py on bigpurple: 197 -> 53
+# mismatched pixels over 195 val slices). Both the target's operator and the guide's own online
+# maps use it; the target is still the offline SENSE image.
+#     MODELS="guide_split_joint_sym_glogit_gacs_walsh" GUIDE_ACCELS=4 SUPPORT_MASK=1 \
+#         sbatch --array=0 --export=ALL bigpurple/guided_recon_knee.sbatch
+WALSH_SMAPS_KWS = dict(walsh_ks=5, walsh_stride=2, window="box")
+MODELS["guide_split_joint_sym_glogit_gacs_walsh"] = dict(
+    MODELS["guide_split_joint_sym_glogit_gacs"], online_smaps="walsh",
+    online_smaps_kws=WALSH_SMAPS_KWS)
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
@@ -1056,6 +1070,10 @@ def make_config(r, model, g, grid):
     training.update(spec.get("training") or {})
     mri = dict(grid["lpdsnet"]["mri"], guide_R=int(g), guide_acs_lines=0,
                guide_mask_dist="uniform")
+    if spec.get("online_smaps"):
+        # a cell's own online-map method ("walsh": the *_walsh cells), the grid's options dropped
+        mri["online_smaps"] = spec["online_smaps"]
+        mri["online_smaps_kws"] = {}
     if mri.get("online_smaps") == "espirit":
         # the fast online ESPIRiT (ESPIRIT_SPEED) under any of the grid's or the cell's options
         mri["online_smaps_kws"] = dict(ESPIRIT_SPEED, **(mri.get("online_smaps_kws") or {}))
