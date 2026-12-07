@@ -1819,6 +1819,7 @@ def test_two_stage_and_learned_maps_cell_configs():
     st1, st2, sme = (cfgs[n] for n in ("lpdsnet_guide_gacs", "guide_split_twostage_gacs",
                                        "guide_split_joint_sym_glogit_gacs_sme"))
     assert st1["task"] == "joint_recon" and st1["training"]["guide_only"] is True
+    assert (st1["training"]["planar_state"], st1["training"]["complex_conv"]) == (True, "planar")
     assert (st1["mri"]["guide_acs_lines"], st1["mri"]["guide_smaps"]) == (15, "online")
     gn = st2["model"]["params"]["guide_net"]
     assert st2["task"] == "recon" and gn["model"] == st1["model"]

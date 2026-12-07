@@ -694,8 +694,14 @@ MODELS["guide_split_joint_sym_glogit_gacs_walsh"] = dict(
 # Launch stage 2 only after stage 1 has finished.
 #     MODELS="lpdsnet_guide_gacs" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
 #     MODELS="guide_split_twostage_gacs" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
+# LPDSNet's speed settings (2026-12-07): the grid's lpdsnet cell never carried any, so it ran the
+# Gauss complex conv on complex iterates. planar_state + the planar complex conv are LGGS's
+# (LGGS_SPEED_TRAINING minus guided_compile, which only fuses the guided nets' glue): no parameter
+# changes, the same map to fp roundoff (tests/test_planar_state.py, test_planar_conv.py).
+LPDS_SPEED_TRAINING = dict(planar_state=True, complex_conv="planar")
 MODELS["lpdsnet_guide_gacs"] = dict(MODELS["lpdsnet"], task="joint_recon", guided=True,
-                                    guide_acs=True, training=dict(guide_only=True))
+                                    guide_acs=True, training=dict(guide_only=True),
+                                    speed=dict(training=LPDS_SPEED_TRAINING))
 MODELS["guide_split_twostage_gacs"] = dict(MODELS["guide_split_ms32_dualcdl_gate1"],
                                            guide_acs=True, guide_net="lpdsnet_guide_gacs")
 # LEARNED COIL MAPS (2026-12-07): guide_split_joint_sym_glogit_gacs with TGVN's sensitivity
