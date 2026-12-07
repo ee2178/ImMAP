@@ -713,10 +713,14 @@ MODELS["guide_split_twostage_gacs"] = dict(MODELS["guide_split_ms32_dualcdl_gate
 #     MODELS="guide_split_joint_sym_glogit_gacs_sme" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
 SME_KWS = dict(chans=TGVN_SIZE["sens_chans"], pools=TGVN_SIZE["sens_pools"], source="kspace",
                phase_ref="acs")
+# gate_dK 5 (2026-12-07): the joint cells' every-layer gates cost a third of a step (A100, the
+# g4 joint cell: 1.095 -> 0.742 s/step at gate_dK 5, .claude_bench/bench_gate.py) for no measured
+# gain (g1: 25.762 at 5, 25.748 at 1), so this cell rebuilds them every 5 layers.
 MODELS["guide_split_joint_sym_glogit_gacs_sme"] = dict(
     MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
         type="GuideSplit", params=dict(
-            MODELS["guide_split_joint_sym_glogit_gacs"]["model"]["params"], sens_net=SME_KWS)))
+            MODELS["guide_split_joint_sym_glogit_gacs"]["model"]["params"], sens_net=SME_KWS,
+            gate_dK=5)))
 # ... and its FAST CONTROL at a fully-sampled guide (2026-12-07): the g1 guided GuideSplit
 # (guide_split_ms32_dualcdl, gate_dK 5 -- the best g1 run, gex1ig7x) with the same estimator. The
 # net takes the side k-space and forms its guide image with the guide's learned maps, phase-

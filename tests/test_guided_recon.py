@@ -1831,6 +1831,7 @@ def test_two_stage_and_learned_maps_cell_configs():
     assert st2["model"]["params"]["gate_dK"] == 1 and "joint" not in st2["model"]["params"]
     assert sme["model"]["params"]["sens_net"] == dict(chans=8, pools=4, source="kspace",
                                                       phase_ref="acs")
+    assert sme["model"]["params"]["gate_dK"] == 5
     a, b = (g1[n] for n in ("guide_split_ms32_dualcdl_sme", "guide_split_ms32_dualcdl"))
     assert a["task"] == "recon" and a["mri"] == b["mri"] and a["mri"]["guide_R"] == 1
     assert a["model"]["params"] == dict(b["model"]["params"], sens_net=sme["model"]["params"]
