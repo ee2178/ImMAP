@@ -59,16 +59,23 @@ class LearnedSmaps(nn.Module):
         self.unet = _StableNormUnet(int(chans), int(pools))
         self.source, self.phase_ref, self.eps = source, phase_ref, float(eps)
 
-    def acs(self, k):
-        """k with only its contiguous centre lines kept (the ACS)."""
+    def acs(self, k, acs_lines=None):
+        """k with only its contiguous centre lines kept (the ACS) -- at most `acs_lines` of them
+        when given (a fully-sampled scan's "ACS" is otherwise all of k-space)."""
         cols = sampled_columns(k)
         lines = acs_line_count(cols)
+        if acs_lines is not None:
+            lines = min(lines, int(acs_lines))
         if lines <= 0:
             raise ValueError("LearnedSmaps: the k-space samples no centre line (no ACS)")
         return k * center_mask(cols, lines).to(k.dtype)
 
-    def forward(self, k):
-        k_acs = self.acs(k) if (self.source == "acs" or self.phase_ref == "acs") else None
+    def forward(self, k, acs_lines=None):
+        """`acs_lines`: cap on the ACS (input and phase reference); None = the contiguous centre
+        run. A guided net passes the target's count for a fully-sampled guide, so both scans are
+        phase-referenced at the same resolution."""
+        k_acs = (self.acs(k, acs_lines) if (self.source == "acs" or self.phase_ref == "acs")
+                 else None)
         k_in = k if self.source == "kspace" else hamming_window(k_acs)
         c = ifftc(k_in)
         B, C, H, W = c.shape

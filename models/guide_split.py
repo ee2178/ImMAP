@@ -612,11 +612,15 @@ class GuideSplitNet(nn.Module):
         # of models/learned_smaps.py::LearnedSmaps, trained with the net. It replaces the coil
         # maps of E (the target's, from its undersampled k-space) and, joint, of E_g (the guide's,
         # from the side k-space; ONE estimator for both scans, as TGVN's). E still arrives with
-        # the loop's online maps, which this overrides.
+        # the loop's online maps, which this overrides. GUIDED (not joint), the net then takes the
+        # side k-space too and forms its guide image with the guide's learned maps (phase-
+        # referenced at the target's ACS width), so guide and target share one phase convention
+        # -- the online maps' guide image would carry ESPIRiT's.
         self.sens_net = None
         if sens_net is not None:
             from models.learned_smaps import LearnedSmaps
             self.sens_net = LearnedSmaps(**sens_net)
+            self.guide_domain = "kspace"
         # guide_net (2026-12-07): the TWO-STAGE control -- a PRETRAINED guide reconstruction net,
         # frozen, run on the accelerated side k-space before anything else sees the guide (load_
         # frozen_guide_net). Guided (not joint) only; the net then takes the side k-space.
@@ -625,6 +629,8 @@ class GuideSplitNet(nn.Module):
             if self.joint:
                 raise ValueError("guide_net is the two-stage control of a GUIDED net; a joint net "
                                  "reconstructs its guide itself")
+            if self.sens_net is not None:
+                raise ValueError("guide_net and sens_net together are not implemented")
             self.guide_net, self.guide_net_spec = load_frozen_guide_net(guide_net)
             self.guide_domain = "kspace"
 
@@ -686,17 +692,30 @@ class GuideSplitNet(nn.Module):
 
     # -- forward ------------------------------------------------------------------------------
     def _learned_operators(self, y, guide, E, E_g):
-        """(E, E_g) with their coil maps replaced by sens_net's (the guide's only when joint and
-        given as side k-space)."""
+        """(E, E_g, guide): E's coil maps replaced by sens_net's; joint, E_g's too (the side
+        k-space's own); guided, the guide image formed from the side k-space with ITS learned
+        maps, phase-referenced at the target's ACS width."""
         from operators.accessors import set_sensitivity_map
         E = set_sensitivity_map(E, self.sens_net(y))
-        if self.joint and guide is not None:
+        if not self.joint:
+            if guide is None:
+                raise ValueError("a guided GuideSplitNet with sens_net needs the side k-space")
+            from models.learned_smaps import sampled_columns
+            from operators.fourier import ifftc
+            from physics.online_smaps import acs_line_count
+            side = guide[:, 0] if guide.dim() == 5 else guide
+            if side.shape != y.shape:
+                raise ValueError(f"side k-space {tuple(side.shape)} must match the main k-space "
+                                 f"{tuple(y.shape)} (guided sens_net takes it as k-space)")
+            s_g = self.sens_net(side, acs_lines=acs_line_count(sampled_columns(y)))
+            return E, E_g, (s_g.conj() * ifftc(side)).sum(dim=1, keepdim=True)
+        if guide is not None:
             side = guide[:, 0] if guide.dim() == 5 else guide
             if E_g is None:
                 from models.joint_lggs import JointLGGSNet
                 E_g = JointLGGSNet.guide_operator(E, side)
             E_g = set_sensitivity_map(E_g, self.sens_net(side))
-        return E, E_g
+        return E, E_g, guide
 
     def _guide_recon(self, guide, E):
         """The frozen guide net's reconstruction of the accelerated side k-space `guide`, under
@@ -721,7 +740,7 @@ class GuideSplitNet(nn.Module):
         if E is None:
             E = Identity()
         if self.sens_net is not None:
-            E, E_g = self._learned_operators(y, guide, E, E_g)
+            E, E_g, guide = self._learned_operators(y, guide, E, E_g)
         if self.guide_net is not None:
             if guide is None:
                 raise ValueError("a two-stage GuideSplitNet (guide_net) needs the side k-space")

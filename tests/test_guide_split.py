@@ -495,7 +495,7 @@ def test_joint_learned_maps_replace_both_operators():
     seen = []
     orig = net.sens_net.forward
     net.sens_net.forward = lambda k: (seen.append(k), orig(k))[1]
-    E_t, E_g = net._learned_operators(y, side, E, JointLGGSNet.guide_operator(E, side))
+    E_t, E_g, _ = net._learned_operators(y, side, E, JointLGGSNet.guide_operator(E, side))
     assert len(seen) == 2 and seen[0] is y and seen[1] is side
     assert not torch.allclose(get_sensitivity_map(E_t), get_sensitivity_map(E))
     seen.clear()
@@ -555,6 +555,38 @@ def test_two_stage_frozen_guide_net():
                 pass
     finally:
         osm.online_smaps = real
+
+
+
+def test_guided_learned_maps_form_the_guide_image():
+    """Guided sens_net (the g1 control): the net takes the side k-space; the target's operator
+    gets the learned maps of y, and the guide image is the side k-space combined with ITS learned
+    maps, phase-referenced at the target's ACS width (not the full fully-sampled guide)."""
+    from operators.accessors import get_sensitivity_map
+    from operators.fourier import ifftc
+    E = operator(seed=0)
+    x_gt = crandn(1, 1, 32, 24)
+    full = (FFT2D() @ E.ops[-1]).forward(crandn(1, 1, 32, 24))      # a fully-sampled guide
+    y = E.forward(x_gt)
+    net = GuideSplitNet(K=2, Ms=6, sens_net=dict(chans=4, pools=2), **SMALL)
+    assert net.guide_domain == "kspace"
+    seen = []
+    orig = net.sens_net.forward
+    net.sens_net.forward = lambda k, acs_lines=None: (seen.append(acs_lines), orig(k, acs_lines))[1]
+    E_t, _, g = net._learned_operators(y, full, E, None)
+    from physics.online_smaps import acs_line_count
+    from models.learned_smaps import sampled_columns
+    n_t = acs_line_count(sampled_columns(y))
+    assert seen == [None, n_t] and g.shape == x_gt.shape
+    s_g = orig(full, n_t)
+    assert torch.allclose(g, (s_g.conj() * ifftc(full)).sum(1, keepdim=True), atol=1e-5)
+    # the guide is phase-referenced on the target's ACS width: its low-res image is real
+    low = (s_g.conj() * ifftc(net.sens_net.acs(full, n_t))).sum(1)
+    assert low.imag.abs().max() < 1e-4 * low.abs().max()
+    assert not torch.allclose(get_sensitivity_map(E_t), get_sensitivity_map(E))
+    x_hat, _ = net(y, guide=full, E=E)
+    (x_hat - x_gt).abs().pow(2).mean().backward()
+    assert net.sens_net.unet.unet.down_sample_layers[0].layers[0].weight.grad.abs().sum() > 0
 
 
 if __name__ == "__main__":

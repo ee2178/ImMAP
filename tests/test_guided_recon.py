@@ -550,6 +550,26 @@ def test_train_recon_end_to_end_lggs_gets_the_side_image():
         assert spy.guides and all(g == (1, 1, H, W) for g in spy.guides), spy.guides
 
 
+def test_train_recon_end_to_end_guide_split_learned_maps():
+    """The g1 learned-maps control through train_recon: a guided GuideSplit with sens_net takes
+    the (fully-sampled) side k-space, trains and validates."""
+    from models.guide_split import GuideSplitNet
+    import physics.online_smaps as osm
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        csv, maps = make_data(root)
+        real = osm.online_smaps
+        osm.online_smaps = lambda y, mask, **kw: torch.full_like(y, C ** -0.5)  # no LAPACK here
+        try:
+            net = GuideSplitNet(K=2, M=8, Ms=6, P=5, s=2, Mh=4, guide_window=5, k_Mh=4,
+                                sens_net=dict(chans=4, pools=2))
+            spy = Spy(net)
+            wb = run_recon(spy, csv, root, d, online_smaps="espirit", use_organ_mask=True)
+        finally:
+            osm.online_smaps = real
+        assert spy.guides and all(g == (1, C, H, W) for g in spy.guides), spy.guides
+        assert any("val/psnr" in c for c in wb.calls)
+
+
 def test_gt_max_metrics_are_per_slice_and_scale_free():
     """metric_range "gt_max": PSNR against each slice's own peak, averaged over slices, so a
     global intensity scale (scale_fac) cannot move it; the fixed range-1 PSNR moves by
@@ -1787,6 +1807,12 @@ def test_two_stage_and_learned_maps_cell_configs():
                         "--out", out, "--support-mask", "--models", "lpdsnet_guide_gacs",
                         "guide_split_twostage_gacs", "guide_split_joint_sym_glogit_gacs_sme",
                         "--guide-accels", "4"], check=True, cwd=REPO, stdout=subprocess.DEVNULL)
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make_guided_recon_configs.py"),
+                        "--out", out, "--support-mask", "--models", "guide_split_ms32_dualcdl_sme",
+                        "guide_split_ms32_dualcdl", "--guide-accels", "1"], check=True, cwd=REPO,
+                       stdout=subprocess.DEVNULL)
+        g1 = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}_R8_g1.json")))
+              for n in ("guide_split_ms32_dualcdl_sme", "guide_split_ms32_dualcdl")}
         cfgs = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}_R8_g4.json")))
                 for n in ("lpdsnet_guide_gacs", "guide_split_twostage_gacs",
                           "guide_split_joint_sym_glogit_gacs_sme")}
@@ -1804,7 +1830,12 @@ def test_two_stage_and_learned_maps_cell_configs():
     assert st2["model"]["params"]["gate_dK"] == 1 and "joint" not in st2["model"]["params"]
     assert sme["model"]["params"]["sens_net"] == dict(chans=8, pools=4, source="kspace",
                                                       phase_ref="acs")
-    for c, fn in ((st1, train_joint_recon), (sme, train_joint_recon), (st2, train_recon)):
+    a, b = (g1[n] for n in ("guide_split_ms32_dualcdl_sme", "guide_split_ms32_dualcdl"))
+    assert a["task"] == "recon" and a["mri"] == b["mri"] and a["mri"]["guide_R"] == 1
+    assert a["model"]["params"] == dict(b["model"]["params"], sens_net=sme["model"]["params"]
+                                        ["sens_net"])
+    for c, fn in ((st1, train_joint_recon), (sme, train_joint_recon), (st2, train_recon),
+                  (a, train_recon)):
         params = inspect.signature(fn).parameters
         for block in ("training", "mri", "paths"):
             for k in c[block]:
