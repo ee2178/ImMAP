@@ -549,7 +549,7 @@ class GuideSplitNet(nn.Module):
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
                  zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
-                 guide_logit0=None, guide_logit_layers=None):
+                 guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -608,6 +608,31 @@ class GuideSplitNet(nn.Module):
             # the net (as LGGS's tied W's), else most layers' gates would never be used
             for layer in self.layers[1:]:
                 layer.gate_t, layer.gate_g = self.layers[0].gate_t, self.layers[0].gate_g
+        # sens_net (2026-12-07): LEARNED COIL MAPS -- {"chans", "pools", "source", "phase_ref"}
+        # of models/learned_smaps.py::LearnedSmaps, trained with the net. It replaces the coil
+        # maps of E (the target's, from its undersampled k-space) and, joint, of E_g (the guide's,
+        # from the side k-space; ONE estimator for both scans, as TGVN's). E still arrives with
+        # the loop's online maps, which this overrides.
+        self.sens_net = None
+        if sens_net is not None:
+            from models.learned_smaps import LearnedSmaps
+            self.sens_net = LearnedSmaps(**sens_net)
+        # guide_net (2026-12-07): the TWO-STAGE control -- a PRETRAINED guide reconstruction net,
+        # frozen, run on the accelerated side k-space before anything else sees the guide (load_
+        # frozen_guide_net). Guided (not joint) only; the net then takes the side k-space.
+        self.guide_net, self.guide_net_spec = None, None
+        if guide_net is not None:
+            if self.joint:
+                raise ValueError("guide_net is the two-stage control of a GUIDED net; a joint net "
+                                 "reconstructs its guide itself")
+            self.guide_net, self.guide_net_spec = load_frozen_guide_net(guide_net)
+            self.guide_domain = "kspace"
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.guide_net is not None:
+            self.guide_net.eval()                         # frozen: always in eval mode
+        return self
 
     # -- inputs -------------------------------------------------------------------------------
     def _pre(self, y, E):
@@ -660,9 +685,47 @@ class GuideSplitNet(nn.Module):
         return torch.complex(F.avg_pool2d(h.real, st), F.avg_pool2d(h.imag, st)) if st > 1 else h
 
     # -- forward ------------------------------------------------------------------------------
+    def _learned_operators(self, y, guide, E, E_g):
+        """(E, E_g) with their coil maps replaced by sens_net's (the guide's only when joint and
+        given as side k-space)."""
+        from operators.accessors import set_sensitivity_map
+        E = set_sensitivity_map(E, self.sens_net(y))
+        if self.joint and guide is not None:
+            side = guide[:, 0] if guide.dim() == 5 else guide
+            if E_g is None:
+                from models.joint_lggs import JointLGGSNet
+                E_g = JointLGGSNet.guide_operator(E, side)
+            E_g = set_sensitivity_map(E_g, self.sens_net(side))
+        return E, E_g
+
+    def _guide_recon(self, guide, E):
+        """The frozen guide net's reconstruction of the accelerated side k-space `guide`, under
+        the guide's own online maps from its ACS block, phase-aligned to E's maps -- the operator
+        and the maps the guide net was trained with (training/joint_recon.py guide_only)."""
+        from operators import FFT2D, Mask, Sense
+        from operators.accessors import get_sensitivity_map
+        from training.joint_recon import guide_maps
+        side = guide[:, 0] if guide.dim() == 5 else guide
+        sp = self.guide_net_spec
+        maps_g, mask_g = guide_maps(side, get_sensitivity_map(E),
+                                    guide_acs_lines=sp["guide_acs_lines"],
+                                    online_smaps=sp.get("online_smaps"),
+                                    online_smaps_kws=sp.get("online_smaps_kws"))
+        E_g = Mask(mask_g) @ FFT2D() @ Sense(maps_g)
+        sigma0 = torch.zeros(side.shape[0], 1, 1, 1, device=side.device)
+        with torch.no_grad():
+            g, _ = self.guide_net(side, E=E_g, sigma=sigma0)
+        return g
+
     def forward(self, y, guide=None, E=None, sigma=None, y_g=None, E_g=None, state=None):
         if E is None:
             E = Identity()
+        if self.sens_net is not None:
+            E, E_g = self._learned_operators(y, guide, E, E_g)
+        if self.guide_net is not None:
+            if guide is None:
+                raise ValueError("a two-stage GuideSplitNet (guide_net) needs the side k-space")
+            guide = self._guide_recon(guide, E)
         h_img = None
         if self.acs_cal is not None:
             if self.joint:
@@ -757,4 +820,26 @@ class GuideSplitNet(nn.Module):
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
                 f"sym_keys={L.sym_keys}, guide_logit0={self.guide_logit0}, "
+                f"sens_net={self.sens_net is not None}, guide_net={self.guide_net is not None}, "
                 f"params={n}")
+
+
+def load_frozen_guide_net(spec):
+    """GuideSplitNet(guide_net=spec)'s frozen first stage: spec = {"model": {"type", "params"}
+    (the guide run's model block), "ckpt": its net_bestval.ckpt, "guide_acs_lines",
+    "online_smaps", "online_smaps_kws"} -> (net, spec). Its weights are part of the outer net's
+    state dict, so a trained two-stage net reloads them with the rest; the checkpoint must still
+    exist when the net is built."""
+    from models import build_model
+    if not isinstance(spec, dict) or "ckpt" not in spec or "model" not in spec:
+        raise ValueError(f"guide_net must be {{'model': ..., 'ckpt': ..., 'guide_acs_lines': ...}}"
+                         f", got {spec!r}")
+    if not int(spec.get("guide_acs_lines") or 0):
+        raise ValueError("guide_net calibrates the guide's maps on its ACS block: set "
+                         "guide_acs_lines > 0")
+    net = build_model({"model": spec["model"]})
+    sd = torch.load(spec["ckpt"], map_location="cpu", weights_only=False)
+    net.load_state_dict(sd["model_state_dict"])
+    for q in net.parameters():
+        q.requires_grad_(False)
+    return net.eval(), dict(spec)

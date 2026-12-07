@@ -1730,6 +1730,89 @@ def test_train_joint_recon_end_to_end():
         assert panel_tiles((panel, caption))[0] == 5 and panel_tiles((gpanel, gcap))[0] == 4
 
 
+def test_train_joint_recon_guide_only():
+    """guide_only (the two-stage control's first stage): an UNGUIDED net trained on the guide's
+    own measurement alone -- E_g on the guide's online maps, sigma 0 -- the guide loss only, the
+    best checkpoint by guide val PSNR; refused without the guide's own maps."""
+    import physics.online_smaps as osm
+    from models import build_model
+    from training.joint_recon import train_joint_recon
+    from operators.accessors import get_mask
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+        csv, maps = make_data(root)
+        loader = lambda: get_paired_knee_loader(csv, [root], batch_size=1, shuffle=False,
+                                                drop_last=False, scale_fac=1.0, start_slice=1,
+                                                end_slice=3, num_workers=0)
+        real = osm.online_smaps
+        osm.online_smaps = lambda y, mask, **kw: torch.full_like(y, C ** -0.5)
+        try:
+            net = build_model({"model": {"type": "MGLPDSNet", "params": dict(
+                M=8, C=1, P=5, s=2, K=2, is_complex=True, preproc="kspace")}})
+            seen = []
+            fwd = net.forward
+            net.forward = lambda y, E=None, sigma=None: (seen.append(
+                (y.shape, float(sigma.abs().max()), int(get_mask(E)[0, 0, 0].sum()))),
+                fwd(y, E=E, sigma=sigma))[1]
+            wb = FakeWandb()
+            train_joint_recon(net, torch.optim.Adam(net.parameters(), lr=1e-4), None, "cpu",
+                              loader(), loader(), wandb=wb, num_epochs=1, steps_per_epoch=2,
+                              val_every_epochs=1, R=4, acs_lines=4, online_smaps="espirit",
+                              guide_R=4, guide_val_offset=2, guide_acs_lines=4,
+                              guide_smaps="online", guide_only=True, use_organ_mask=True,
+                              noise_std=(0.0, 0.01), val_seed=0, save_dir=d)
+            assert seen and all(sg == 0.0 for _, sg, _ in seen)      # the guide is not noised
+            W = seen[0][0][-1]
+            assert all(nl < W for _, _, nl in seen)                    # the guide's lines
+            logged = {k: v for c in wb.calls for k, v in c.items()}
+            assert logged["train/loss_target"] == 0.0 and logged["train/loss_guide"] > 0
+            assert "val/guide_psnr" in logged
+            ck = torch.load(os.path.join(d, "net_bestval.ckpt"), weights_only=False)
+            assert abs(ck["best_val_loss"] + logged["val/guide_psnr"]) < 1e-4
+            raises(ValueError, lambda: train_joint_recon(
+                net, None, None, "cpu", loader(), None, num_epochs=1, steps_per_epoch=1, R=4,
+                acs_lines=4, online_smaps="espirit", guide_R=4, guide_acs_lines=4,
+                guide_only=True, save_dir=d), "guide_smaps")
+        finally:
+            osm.online_smaps = real
+
+
+def test_two_stage_and_learned_maps_cell_configs():
+    """lpdsnet_guide_gacs (joint_recon, guide_only, the guide's own maps), its frozen use in
+    guide_split_twostage_gacs (the stage-1 cell's block and best checkpoint at the same R_g, the
+    maps it was trained with) and the learned-maps joint cell; every key a trainer argument."""
+    from training.joint_recon import train_joint_recon
+    from training.recon import train_recon
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "make_guided_recon_configs.py"),
+                        "--out", out, "--support-mask", "--models", "lpdsnet_guide_gacs",
+                        "guide_split_twostage_gacs", "guide_split_joint_sym_glogit_gacs_sme",
+                        "--guide-accels", "4"], check=True, cwd=REPO, stdout=subprocess.DEVNULL)
+        cfgs = {n: json.load(open(os.path.join(out, "knee", "guided", f"{n}_R8_g4.json")))
+                for n in ("lpdsnet_guide_gacs", "guide_split_twostage_gacs",
+                          "guide_split_joint_sym_glogit_gacs_sme")}
+    st1, st2, sme = (cfgs[n] for n in ("lpdsnet_guide_gacs", "guide_split_twostage_gacs",
+                                       "guide_split_joint_sym_glogit_gacs_sme"))
+    assert st1["task"] == "joint_recon" and st1["training"]["guide_only"] is True
+    assert (st1["mri"]["guide_acs_lines"], st1["mri"]["guide_smaps"]) == (15, "online")
+    gn = st2["model"]["params"]["guide_net"]
+    assert st2["task"] == "recon" and gn["model"] == st1["model"]
+    assert gn["ckpt"] == st1["paths"]["save_dir"] + "/net_bestval.ckpt"
+    assert gn["guide_acs_lines"] == 15 == st2["mri"]["guide_acs_lines"]
+    assert (gn["online_smaps"], gn["online_smaps_kws"]) == (st1["mri"]["online_smaps"],
+                                                            st1["mri"]["online_smaps_kws"])
+    assert st2["mri"]["guide_val_offset"] == st1["mri"]["guide_val_offset"] == 2
+    assert st2["model"]["params"]["gate_dK"] == 1 and "joint" not in st2["model"]["params"]
+    assert sme["model"]["params"]["sens_net"] == dict(chans=8, pools=4, source="kspace",
+                                                      phase_ref="acs")
+    for c, fn in ((st1, train_joint_recon), (sme, train_joint_recon), (st2, train_recon)):
+        params = inspect.signature(fn).parameters
+        for block in ("training", "mri", "paths"):
+            for k in c[block]:
+                if block == "training" and k in TRAIN_PY_KEYS:
+                    continue
+                assert k in params, f"{block}.{k} is not a {fn.__name__} argument"
+
+
 def test_guide_map_phase_alignment():
     """align_map_phase: maps that differ from the reference by a per-pixel phase come back as the
     reference (the guide keeps the target's phase convention); orthogonal pixels are untouched."""

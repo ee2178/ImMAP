@@ -684,6 +684,33 @@ WALSH_SMAPS_KWS = dict(walsh_ks=5, walsh_stride=2, window="box")
 MODELS["guide_split_joint_sym_glogit_gacs_walsh"] = dict(
     MODELS["guide_split_joint_sym_glogit_gacs"], online_smaps="walsh",
     online_smaps_kws=WALSH_SMAPS_KWS)
+# THE TWO-STAGE CONTROL (2026-12-07): is reconstructing the guide JOINTLY worth more than
+# reconstructing it first? Stage 1, lpdsnet_guide_gacs: the grid's LPDSNet trained on the guide
+# alone (task joint_recon, guide_only) -- the joint runs' guide problem exactly: guide R_g with its
+# 15-line ACS, its own online maps phase-aligned to the target's, the same g* and loss mask.
+# Stage 2, guide_split_twostage_gacs: the guided GuideSplit the joint cells are built from
+# (guide_split_ms32_dualcdl_gate1) with that LPDSNet, frozen, reconstructing its guide from the
+# accelerated side k-space (GuideSplitNet guide_net: stage 1's net_bestval.ckpt at the same R_g).
+# Launch stage 2 only after stage 1 has finished.
+#     MODELS="lpdsnet_guide_gacs" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
+#     MODELS="guide_split_twostage_gacs" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
+MODELS["lpdsnet_guide_gacs"] = dict(MODELS["lpdsnet"], task="joint_recon", guided=True,
+                                    guide_acs=True, training=dict(guide_only=True))
+MODELS["guide_split_twostage_gacs"] = dict(MODELS["guide_split_ms32_dualcdl_gate1"],
+                                           guide_acs=True, guide_net="lpdsnet_guide_gacs")
+# LEARNED COIL MAPS (2026-12-07): guide_split_joint_sym_glogit_gacs with TGVN's sensitivity
+# network inside (GuideSplitNet sens_net; models/learned_smaps.py): one NormUnet (TGVN's size,
+# chans 8, pools 4) estimates the target's maps from its undersampled k-space and the guide's from
+# the side k-space, trained end to end; complex, unit RSS, each phase-referenced to its own scan's
+# low-resolution ACS image (Sljiva's phase_correct). The online ESPIRiT maps then only build the
+# operator the net overrides. Against tgvn_c6_ownmaps_gacs: the same map estimator in both.
+#     MODELS="guide_split_joint_sym_glogit_gacs_sme" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch --array=0 ...
+SME_KWS = dict(chans=TGVN_SIZE["sens_chans"], pools=TGVN_SIZE["sens_pools"], source="kspace",
+               phase_ref="acs")
+MODELS["guide_split_joint_sym_glogit_gacs_sme"] = dict(
+    MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
+        type="GuideSplit", params=dict(
+            MODELS["guide_split_joint_sym_glogit_gacs"]["model"]["params"], sens_net=SME_KWS)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],
@@ -1137,6 +1164,19 @@ def make_config(r, model, g, grid):
             "ckpt": f"trained_nets/guided_recon/{ANATOMY}/{run_tag()}/{act}/net_bestval.ckpt",
             "params": dict(ACS_TRANSFER_NETS[act]),
             "acs_lines": mri.get("acs_lines"), "center_frac": mri.get("center_frac")}
+    if spec.get("guide_net"):
+        # the two-stage control's frozen guide net: the stage-1 cell's model block and its
+        # best-validation weights at the same R / R_g, and the guide maps it was trained with
+        gn = spec["guide_net"]
+        if int(g) <= 1 or not mri.get("guide_acs_lines"):
+            raise ValueError(f"{model}: guide_net needs an accelerated guide with its ACS")
+        gblock = MODELS[gn]["model"] or grid[MODELS[gn]["grid_base"]]["model"]
+        cfg["model"]["params"]["guide_net"] = {
+            "model": json.loads(json.dumps(gblock)),
+            "ckpt": f"trained_nets/guided_recon/{ANATOMY}/{run_tag()}/{cell_name(r, gn, g)}/"
+                    f"net_bestval.ckpt",
+            "guide_acs_lines": mri["guide_acs_lines"], "online_smaps": mri.get("online_smaps"),
+            "online_smaps_kws": dict(mri.get("online_smaps_kws") or {})}
     if spec.get("acs_cal"):
         # the per-scan ACS gain on the target's K (GuideSplitNet acs_cal): the ACS as cfg["mri"]
         cfg["model"]["params"]["acs_cal"] = dict(

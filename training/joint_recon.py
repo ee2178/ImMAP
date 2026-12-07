@@ -26,6 +26,13 @@ AWGN, online ESPIRiT maps, the image-domain embedding, and the guide undersample
 its line phase redrawn every step, `guide_val_offset` at validation (R_g / 2: complementary to
 the target's lines).
 
+GUIDE ONLY (`guide_only`, 2026-12-07): the first stage of the two-stage control. An UNGUIDED net
+(e.g. LPDSNet) is trained to reconstruct the accelerated guide alone -- net(y_g, E_g, sigma=0) --
+on exactly the joint runs' guide problem: the same guide sampling, its own online maps
+(guide_smaps "online", required), the same g* and loss mask; the target is measured but not
+reconstructed, and the loss is l(g_hat, g*) alone. The best checkpoint is by GUIDE val PSNR.
+GuideSplitNet(guide_net=...) then runs it frozen as the guided net's guide.
+
 Validation on a fixed subset: PSNR / SSIM of |x_hat| against the target AND of |g_hat| against
 the full guide (val/guide_*), next to the zero-filled floors (val/zf_*, val/guide_zf_*). A step
 whose loss or gradient is not finite is skipped (counted in train/skipped). Checkpoints at
@@ -46,7 +53,7 @@ from training.common import (apply_loss_mask, embed_for_net, get_lr, prepare_mea
 from training.forward_op import fixed_val_subset
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
-from training.recon import _guide, _unpack, get_mask
+from training.recon import _guide, _unpack, get_mask, undersample_guide
 from visualization.image import recon_panel
 from visualization.wandb_image import wandb_image
 
@@ -84,7 +91,7 @@ def guide_maps(side_guide, ref_maps, *, guide_acs_lines, online_smaps, online_sm
 def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center_frac,
              adjust_accel, kspace_type, noise_std, noise_dist, online_smaps, online_smaps_kws,
              guide_R, guide_acs_lines, guide_mask_dist, guide_offset, guide_smaps="target",
-             generator=None):
+             generator=None, guide_only=False):
     """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask, E_g).
 
     guide_smaps "target": the guide shares the target's maps and the net builds its operator
@@ -110,8 +117,13 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
     if guide_offset == "random" and float(guide_R) > 1:
         guide_offset = int(torch.randint(int(round(float(guide_R))), (1,), generator=generator,
                                          device=generator.device if generator else "cpu"))
-    side_guide = _guide(net, side, maps, T, device, guide_R, guide_acs_lines, guide_mask_dist,
-                        guide_offset)
+    if guide_only:
+        # the net is unguided (no `guide` input): the accelerated side k-space itself is its y
+        side_guide = undersample_guide(side, guide_R, guide_acs_lines, guide_mask_dist,
+                                       guide_offset)
+    else:
+        side_guide = _guide(net, side, maps, T, device, guide_R, guide_acs_lines,
+                            guide_mask_dist, guide_offset)
     E_g = None
     if guide_smaps == "online":
         if side_guide.dim() != 4:
@@ -133,7 +145,16 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
     return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf, organ, E_g
 
 
-def _run(net, y, E, T, sigma, side_guide, E_g=None):
+def _run_guide_only(net, T, sigma, side_guide, E_g):
+    """(None, g_hat): an unguided net on the guide's measurement alone, at sigma 0 (no noise is
+    added to the guide)."""
+    g, _ = net(side_guide, E=E_g, sigma=torch.zeros_like(sigma))
+    return None, T.forward(g)
+
+
+def _run(net, y, E, T, sigma, side_guide, E_g=None, guide_only=False):
+    if guide_only:
+        return _run_guide_only(net, T, sigma, side_guide, E_g)
     kws = {} if E_g is None else {"E_g": E_g}           # the guide's own operator (guide_smaps)
     out, extra = net(y, E=E, sigma=sigma, guide=side_guide, **kws)
     if not isinstance(extra, dict) or "guide_recon" not in extra:
@@ -171,6 +192,7 @@ def train_joint_recon(
     online_smaps_kws=None, val_kspace_type=None, guide_R=1, guide_acs_lines=0,
     guide_mask_dist="uniform", guide_val_offset=0,
     guide_smaps="target",            # "online": the guide's own maps from its ACS (_measure)
+    guide_only=False,                # train an unguided net on the guide alone (module doc)
     # ---- paths (cfg["paths"]) ----
     save_dir=None, ckpt=None, save_ckpt_fn=save_ckpt,
 ):
@@ -179,15 +201,20 @@ def train_joint_recon(
     if float(guide_loss_weight) < 0:
         raise ValueError(f"guide_loss_weight must be >= 0, got {guide_loss_weight}")
     loss_fn = LOSS_REGISTRY[loss_type]
+    if guide_only and guide_smaps != "online":
+        raise ValueError("guide_only trains on the guide's own operator: set mri.guide_smaps "
+                         "'online' (and guide_acs_lines)")
+    best_key = "guide_psnr" if guide_only else "psnr"
     net.to(device).train()
     print(f"[joint_recon] {type(net).__name__} -- "
           f"{sum(p.numel() for p in net.parameters())} parameters, guide R {guide_R}, "
-          f"lambda_g {float(guide_loss_weight):g}, guide maps {guide_smaps}")
+          f"lambda_g {float(guide_loss_weight):g}, guide maps {guide_smaps}"
+          + (" -- GUIDE ONLY" if guide_only else ""))
     meas = dict(R=R, acs_lines=acs_lines, mask_dist=mask_dist, mask_offset=mask_offset,
                 center_frac=center_frac, adjust_accel=adjust_accel, noise_dist=noise_dist,
                 online_smaps=online_smaps, online_smaps_kws=online_smaps_kws, guide_R=guide_R,
                 guide_acs_lines=guide_acs_lines, guide_mask_dist=guide_mask_dist,
-                guide_smaps=guide_smaps)
+                guide_smaps=guide_smaps, guide_only=guide_only)
     os.makedirs(save_dir, exist_ok=True)
     ckpt_path = os.path.join(save_dir, "net.ckpt")
     bestval_path = os.path.join(save_dir, BESTVAL_CKPT)
@@ -213,10 +240,13 @@ def train_joint_recon(
             y, E, T, sigma, sg, x_star, g_star, _, _, organ, E_g = _measure(
                 batch, net, device, kspace_type=kspace_type, noise_std=noise_std,
                 guide_offset="random", **meas)
-            x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g)
-            l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
+            x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g, guide_only)
             l_g = loss_fn(*apply_loss_mask(g_star, g_hat, organ, use_organ_mask), sigma)
-            loss = l_t + float(guide_loss_weight) * l_g
+            if guide_only:
+                l_t, loss = torch.zeros_like(l_g), l_g
+            else:
+                l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
+                loss = l_t + float(guide_loss_weight) * l_g
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(
@@ -255,15 +285,15 @@ def train_joint_recon(
             print(f"[epoch {epoch}] val target PSNR {val['psnr']:.2f} dB (zf {val['zf_psnr']:.2f})"
                   f", guide PSNR {val['guide_psnr']:.2f} dB (zf {val['guide_zf_psnr']:.2f}) "
                   f"-- {time.time() - t_val:.0f}s")
-            if save_ckpt_fn and math.isfinite(val["psnr"]) and val["psnr"] > best_val_psnr:
-                best_val_psnr = val["psnr"]
+            if save_ckpt_fn and math.isfinite(val[best_key]) and val[best_key] > best_val_psnr:
+                best_val_psnr = val[best_key]
                 save_ckpt_fn(bestval_path, model=net, step=global_step,
                              backtrack_count=backtrack_count, best_loss=best_loss,
                              best_val_loss=-best_val_psnr)
         if save_ckpt_fn and (at_val or epoch + 1 == num_epochs):
             save_ckpt_fn(ckpt_path, model=net, optimizer=opt, scheduler=sched, step=global_step,
                          backtrack_count=backtrack_count, best_loss=best_loss,
-                         best_val_loss=None if val is None else -float(val["psnr"]))
+                         best_val_loss=None if val is None else -float(val[best_key]))
     return net
 
 
@@ -280,6 +310,8 @@ def _panels(x_star, x_hat, x_zf, g_star, g_hat, g_zf, mask, metric_range, epoch,
     for key, ref, est, zf, extra, what in (
             ("val/recon_example", x_star, x_hat, x_zf, [m(g_hat)], "target"),
             ("val/guide_example", g_star, g_hat, g_zf, [], "guide")):
+        if est is None:                  # guide_only: no target reconstruction
+            continue
         img, st = recon_panel(m(ref), m(est), zero_filled=m(zf), guides=extra)
         s1 = compute_metrics(ref[:1].abs(), est[:1].abs(), data_range=metric_range,
                              mask=None if mask is None else mask[:1])
@@ -312,7 +344,7 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
         y, E, T, sigma, sg, x_star, g_star, x_zf, g_zf, organ, E_g = _measure(
             batch, net, device, noise_std=noise_std, generator=gen, guide_offset=guide_offset,
             **meas)
-        x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g)
+        x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g, meas.get("guide_only", False))
         b = x_star.shape[0]
         for pre, est, ref in (("", x_hat, x_star), ("zf_", x_zf, x_star),
                               ("guide_", g_hat, g_star), ("guide_zf_", g_zf, g_star)):

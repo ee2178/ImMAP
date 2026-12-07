@@ -453,5 +453,109 @@ def main():
     sys.exit(1 if failed else 0)
 
 
+
+
+def test_learned_smaps_unit_rss_and_acs_phase():
+    """LearnedSmaps: complex unit-RSS maps; phase_ref "acs" makes the scan's ACS image combined
+    with them real and non-negative (Sljiva's phase_correct); gradients reach the U-Net."""
+    from models.learned_smaps import LearnedSmaps
+    from operators.fourier import ifftc
+    E = operator()
+    y = E.forward(crandn(1, 1, 32, 24))
+    for source in ("kspace", "acs"):
+        sm = LearnedSmaps(chans=4, pools=2, source=source)
+        s = sm(y)
+        assert s.shape == y.shape and s.is_complex()
+        assert torch.allclose(s.abs().pow(2).sum(1), torch.ones(1, 32, 24), atol=1e-4)
+        t = (s.conj() * ifftc(sm.acs(y))).sum(1)
+        assert t.imag.abs().max() < 1e-4 * t.abs().max() and (t.real > -1e-6).all()
+        (s.real.sum() + s.imag.sum()).backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in sm.parameters())
+    acs = LearnedSmaps(chans=4, pools=2).acs(y)
+    cols = acs.abs().sum((1, 2))[0] > 0
+    from physics.online_smaps import acs_line_count
+    sampled = y.abs().sum((1, 2))[0] > 0
+    n = acs_line_count(sampled)
+    assert n >= 4 and int(cols.sum()) == n and bool((sampled | ~cols).all())   # the centre run
+
+
+def test_joint_learned_maps_replace_both_operators():
+    """sens_net: the target's and the guide's coil maps come from the learned estimator (one for
+    both scans); gradients reach it through both reconstructions."""
+    from models.joint_lggs import JointLGGSNet
+    from operators.accessors import get_sensitivity_map
+    E = operator(seed=0)
+    x_gt, g_gt = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    gm = torch.zeros(1, 1, 32, 24)
+    gm[..., ::2] = 1.0
+    gm[..., 10:14] = 1.0                                   # the guide's ACS
+    side = (Mask(gm) @ FFT2D() @ E.ops[-1]).forward(g_gt)
+    y = E.forward(x_gt)
+    net = GuideSplitNet(K=2, Ms=6, joint=True, sens_net=dict(chans=4, pools=2), **SMALL)
+    seen = []
+    orig = net.sens_net.forward
+    net.sens_net.forward = lambda k: (seen.append(k), orig(k))[1]
+    E_t, E_g = net._learned_operators(y, side, E, JointLGGSNet.guide_operator(E, side))
+    assert len(seen) == 2 and seen[0] is y and seen[1] is side
+    assert not torch.allclose(get_sensitivity_map(E_t), get_sensitivity_map(E))
+    seen.clear()
+    x_hat, extra = net(y, guide=side, E=E)
+    loss = (x_hat - x_gt).abs().pow(2).mean() + (extra["guide_recon"] - g_gt).abs().pow(2).mean()
+    loss.backward()
+    assert net.sens_net.unet.unet.down_sample_layers[0].layers[0].weight.grad.abs().sum() > 0
+    assert "sens_net=True" in net.extra_repr()
+
+
+def test_two_stage_frozen_guide_net():
+    """guide_net: a pretrained guide net, frozen inside the guided net (its weights in the state
+    dict, no gradient, eval mode), reconstructs the guide from the side k-space under the guide's
+    own online maps; the net then takes k-space guides."""
+    import tempfile
+    import physics.online_smaps as osm
+    from models import build_model
+    block = {"type": "MGLPDSNet", "params": dict(M=8, C=1, P=5, s=2, K=2, is_complex=True,
+                                                  preproc="kspace")}
+    g_net = build_model({"model": block})
+    E = operator(seed=0)
+    C = E.ops[-1].smaps.shape[1]
+    gm = torch.zeros(1, 1, 32, 24)
+    gm[..., ::2] = 1.0
+    gm[..., 10:14] = 1.0
+    side = (Mask(gm) @ FFT2D() @ E.ops[-1]).forward(crandn(1, 1, 32, 24))
+    real = osm.online_smaps
+    osm.online_smaps = lambda k, mask, **kw: torch.full_like(k, C ** -0.5)   # no LAPACK here
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            ck = os.path.join(d, "net_bestval.ckpt")
+            torch.save({"model_state_dict": g_net.state_dict()}, ck)
+            spec = dict(model=block, ckpt=ck, guide_acs_lines=4, online_smaps="espirit",
+                        online_smaps_kws={})
+            net = GuideSplitNet(K=2, Ms=6, guide_net=spec, **SMALL)
+            assert net.guide_domain == "kspace"
+            assert all(not p.requires_grad for p in net.guide_net.parameters())
+            assert any(k.startswith("guide_net.") for k in net.state_dict())
+            net.train()
+            assert not net.guide_net.training
+            x_gt = crandn(1, 1, 32, 24)
+            y = E.forward(x_gt)
+            x_hat, _ = net(y, guide=side, E=E)
+            (x_hat - x_gt).abs().pow(2).mean().backward()
+            assert all(p.grad is None for p in net.guide_net.parameters())
+            assert net.layers[0].A_t.conv_real.weight.grad is not None
+            # the same as the guided net fed the frozen net's reconstruction as an image guide
+            g = net._guide_recon(side, E)
+            net.guide_net_ = net.guide_net
+            net.guide_net, net.guide_domain = None, "image"
+            x_img, _ = net(y, guide=g, E=E)
+            assert torch.allclose(x_hat.detach(), x_img.detach(), atol=1e-5)
+            try:
+                GuideSplitNet(K=2, Ms=6, joint=True, guide_net=spec, **SMALL)
+                raise AssertionError("joint + guide_net must fail")
+            except ValueError:
+                pass
+    finally:
+        osm.online_smaps = real
+
+
 if __name__ == "__main__":
     main()
