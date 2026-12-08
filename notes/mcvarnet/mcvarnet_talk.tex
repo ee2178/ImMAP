@@ -1,0 +1,747 @@
+% MC-VarNet talk (Lei, Fang, Zhang, Zeng, ICCV 2023): a shared latent between guide and target.
+% Same format as notes/immap_i2sb/i2sb_talk.tex. Main deck under 30 min; HQS and code detail in the
+% appendix. Learned / fixed status checked against github.com/lpcccc-cv/MC-VarNet at c803aad
+% (models/modules/VANet.py, models/ref_rec_base_model.py, data/IXI_dataset.py).
+% Figures: make_figs.py (real brain scans; crops of the paper's Figs. 5, 6, 8, 9).
+% Compile with pdflatex (twice).
+\documentclass[aspectratio=169, 11pt]{beamer}
+
+\usetheme[progressbar=frametitle, numbering=fraction]{metropolis}
+\usefonttheme[onlymath]{serif}
+
+\usepackage{amsmath, amssymb, mathtools, bm}
+\usepackage{booktabs, array}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{algpseudocode}
+\usetikzlibrary{arrows.meta, calc, decorations.pathreplacing, positioning}
+
+\newcommand{\x}{\bm{x}}
+\newcommand{\y}{\bm{y}}
+\newcommand{\z}{\bm{z}}
+\newcommand{\g}{\bm{g}}
+\newcommand{\nn}{\bm{n}}
+\newcommand{\Am}{\bm{A}}
+\newcommand{\Bm}{\bm{B}}
+\newcommand{\Cm}{\bm{C}}
+\newcommand{\Um}{\bm{U}}
+\newcommand{\Pm}{\bm{P}}
+\newcommand{\Qm}{\bm{Q}}
+\newcommand{\Id}{\bm{I}}
+\newcommand{\Fo}{\bm{F}}
+\newcommand{\Mo}{\bm{M}}
+\newcommand{\So}{\bm{S}}
+\newcommand{\kk}{\bm{k}}
+
+\definecolor{ca}{RGB}{31, 119, 180}   % blue: fixed / known physics, given data
+\definecolor{cb}{RGB}{23, 140, 120}   % teal
+\definecolor{cc}{RGB}{214, 110, 20}   % orange: learned
+\definecolor{cmean}{RGB}{200, 40, 50} % red: a weight the paper leaves open; fixed in the code
+\setbeamercolor{alerted text}{fg=cb}
+
+% learned / fixed colour code, used in every equation from the MC-VarNet section on
+\newcommand{\lrn}[1]{\textcolor{cc}{#1}}
+\newcommand{\fix}[1]{\textcolor{ca}{#1}}
+\newcommand{\stk}[1]{\textcolor{cmean}{#1}}
+\newcommand{\legendLF}{%
+  {\footnotesize \textcolor{cc}{$\blacksquare$}~learned\quad
+   \textcolor{ca}{$\blacksquare$}~fixed or given\quad
+   \textcolor{cmean}{$\blacksquare$}~a weight the paper leaves open; fixed in the code}}
+
+% image cells: \im{width}{name}
+\newcommand{\im}[2]{\includegraphics[width=#1]{figs/#2}}
+\newcommand{\src}[1]{\par\vspace{2pt}{\tiny\color{black!55}#1}}
+
+\title{MC-VarNet: a shared latent between guide and target}
+\subtitle{Lei, Fang, Zhang, Zeng. Decomposition-based variational network for multi-contrast
+  MRI super-resolution and reconstruction. ICCV 2023}
+\author{Eric Eng}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+%=============================================================================================
+\begin{frame}{Three ideas}
+\begin{enumerate}
+  \setlength{\itemsep}{7pt}
+  \item \textbf{E2E-VarNet unrolls gradient descent} on data fidelity plus a learned prior.
+  \item \textbf{A guide helps, but only where the contrasts agree}, and only if it is clean.
+  \item \textbf{MC-VarNet splits the guide} into a common and a unique part, and ties only the
+        common part to the target, in a learned feature space: $\Am\x \approx \Bm\Cm$.
+\end{enumerate}
+\end{frame}
+
+%=============================================================================================
+\section{Background}
+%=============================================================================================
+
+\begin{frame}{The MRI reconstruction problem}
+\centering
+\begin{tikzpicture}[font=\footnotesize, >={Stealth[length=4.5pt, width=3.5pt]},
+                    pic/.style={inner sep=0pt, draw=black!40},
+                    lbl/.style={anchor=north, align=center}]
+  \node[pic] (x) at (0,0) {\im{1.65cm}{mri_x}};
+  \node[lbl] at (0,-0.95) {image $\x$};
+  \draw[->, thick] (0.95,0) -- node[above] {$\times\So_i$} (1.75,0);
+  \foreach \j/\d in {2/0.3, 1/0.15, 0/0} {
+    \node[pic] at (2.7+\d, \d) {\im{1.65cm}{mri_coil\j}};
+    \node[pic] at (5.4+\d, \d) {\im{1.65cm}{mri_k\j}};
+    \node[pic] at (8.1+\d, \d) {\im{1.65cm}{mri_km\j}};}
+  \node[lbl] at (2.7,-0.95) {coil images $\So_i\x$};
+  \draw[->, thick] (3.85,0) -- node[above] {$\Fo$} (4.45,0);
+  \node[lbl] at (5.4,-0.95) {k-space $\Fo\So_i\x$};
+  \draw[->, thick] (6.55,0) -- node[above] {$\Mo$} (7.15,0);
+  \node[lbl] at (8.1,-0.95) {sampled lines};
+  \draw[->, thick] (9.25,0) -- node[above] {$+\,\nn$} (9.95,0);
+  \node[font=\normalsize] (y) at (10.2,0) {$\y$};
+  \draw[->, thick, black!50] (10.5,0) -- (11.4,0);
+  \node[pic] at (12.25,0) {\im{1.65cm}{mri_zf}};
+  \node[lbl] at (12.25,-0.95) {zero-filled\\$\sum_i\So_i^H\Fo^{-1}\y$};
+\end{tikzpicture}
+
+\bigskip
+\[
+  \y = \Mo\,\Fo\,\So\,\x + \nn
+  \qquad\Longrightarrow\qquad
+  \hat\x = \arg\min_{\x}\ \tfrac12\|\Mo\Fo\So\x - \y\|_2^2 + \lambda\,\mathcal R(\x)
+\]
+\raggedright
+\small
+Underdetermined at acceleration $R$: a prior $\mathcal R$ is needed. MC-VarNet is single-coil:
+$\So=\Id$.
+\src{fastMRI brain, AXT2, 3 of 20 coils, $4\times$ random columns.}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{The foundation: E2E-VarNet (Sriram et al., MICCAI 2020)}
+\textbf{The problem it solves}
+\[
+  \min_{\x}\ \tfrac12\|\Mo\Fo\So\x - \y\|_2^2 + \lambda\,\mathcal R(\x)
+\]
+\textbf{Gradient descent on it, in k-space} ($\kk_i = \Fo\So_i\x$, one per coil)
+\[
+  \kk^{t+1} = \kk^t
+  - \underbrace{\lrn{\eta^t}\,\fix{\Mo}(\kk^t - \fix{\y})}_{\text{data consistency}}
+  - \underbrace{\fix{\Fo\So}\;\lrn{\mathrm{CNN}^t}\Big(\textstyle\sum_i \fix{\So_i^H\Fo^{-1}}\kk_i^t\Big)}_{
+    \lambda\nabla\mathcal R:\ \text{a U-Net}}
+\]
+
+\medskip
+\begin{itemize}
+  \setlength{\itemsep}{4pt}
+  \item Data consistency: a gradient step on the known physics.
+  \item $\nabla\mathcal R$ is never written down. A U-Net stands in for it: a
+        \textbf{learned, black-box prior}, applied to the coil-combined image.
+\end{itemize}
+
+\vfill
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+% Tissue values: approximate 3 T literature values (T1, T2 in ms; PD relative to CSF).
+% WM 830 / 80 / 0.69, GM 1330 / 110 / 0.80, CSF 4000 / 2000 / 1.0. Simple spin-echo model.
+\begin{frame}{What is an MRI contrast?}
+\begin{columns}[T]
+\begin{column}{0.44\textwidth}
+\centering
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{cc}
+\im{2.6cm}{t1} & \im{2.6cm}{t2} \\
+\footnotesize T1-weighted & \footnotesize T2-weighted \\
+\scriptsize short TR, short TE & \scriptsize long TR, long TE
+\end{tabular}
+
+\medskip
+\[
+  s \approx \mathrm{PD}\,\big(1-e^{-\mathrm{TR}/T_1}\big)\,e^{-\mathrm{TE}/T_2}
+\]
+\raggedright
+\small
+Each tissue has its own $T_1$, $T_2$, PD; the sequence timing picks which one sets the
+brightness.
+\end{column}
+\begin{column}{0.54\textwidth}
+\centering
+\begin{tikzpicture}[declare function={
+    rec(\t,\a,\p) = \p*(1-exp(-\t/\a));
+    dec(\t,\b,\p) = \p*exp(-\t/\b);}]
+\begin{axis}[name=a, width=6.4cm, height=3.1cm, clip=false, axis lines=left, domain=0:5000, samples=120,
+             xmin=0, xmax=5000, ymin=0, ymax=1.05, ytick=\empty, xtick={0,2000,4000},
+             every tick label/.style={font=\tiny},
+             xlabel={TR (ms): recovery, $T_1$}, every axis label/.style={font=\scriptsize},
+             legend style={draw=none, font=\scriptsize, at={(1.03,0.5)}, anchor=west}]
+  \addplot[thick, black!55] {rec(x,830,0.69)};  \addlegendentry{WM}
+  \addplot[thick, cb]       {rec(x,1330,0.8)};  \addlegendentry{GM}
+  \addplot[thick, ca]       {rec(x,4000,1.0)};  \addlegendentry{CSF}
+  \draw[dashed, cmean] (axis cs:500,0) -- (axis cs:500,1.0);
+  \node[anchor=north west, font=\scriptsize, cmean] at (axis cs:560,1.05) {short TR: CSF darkest};
+\end{axis}
+\begin{axis}[at={(a.south)}, anchor=north, yshift=-1.0cm, width=6.4cm, height=3.1cm, clip=false,
+             axis lines=left, domain=0:300, samples=120, xmin=0, xmax=300, ymin=0, ymax=1.05,
+             ytick=\empty, xtick={0,100,200,300}, every tick label/.style={font=\tiny},
+             xlabel={TE (ms): decay, $T_2$}, every axis label/.style={font=\scriptsize}]
+  \addplot[thick, black!55] {dec(x,80,0.69)};
+  \addplot[thick, cb]       {dec(x,110,0.8)};
+  \addplot[thick, ca]       {dec(x,2000,1.0)};
+  \draw[dashed, cmean] (axis cs:100,0) -- (axis cs:100,0.9);
+  \node[anchor=south west, font=\scriptsize, cmean] at (axis cs:105,0.55) {long TE: CSF brightest};
+\end{axis}
+\end{tikzpicture}
+\end{column}
+\end{columns}
+\src{Curves: simple spin-echo model with approximate 3\,T tissue values.}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+% Profile: row 128 of the 224 x 224 slice; the dashed lines mark it (1.11 = 2.6 cm * 95.5 / 224).
+\begin{frame}{Guided reconstruction: add a scan of another contrast}
+\begin{columns}[T]
+\begin{column}{0.6\textwidth}
+\centering
+\begin{tikzpicture}[pic/.style={inner sep=0pt, anchor=south west},
+                    lbl/.style={anchor=south, font=\footnotesize}]
+  \foreach \f/\t [count=\i from 0] in {t1/\textcolor{ca}{guide $\g$ (T1)},
+                                       t2/\textcolor{cc}{target $\x$ (T2)},
+                                       t2_zf/measured $\x$: $4\times$} {
+    \node[pic] at (2.75*\i,0) {\im{2.6cm}{\f}};
+    \node[lbl] at (2.75*\i+1.3,2.6) {\t};}
+  \draw[ca, dashed, thick] (0,1.11) -- (2.6,1.11);
+  \draw[cc, dashed, thick] (2.75,1.11) -- (5.35,1.11);
+\end{tikzpicture}
+
+\begin{tikzpicture}
+\begin{axis}[width=8.6cm, height=3.5cm, axis lines=left, xtick=\empty, ytick=\empty,
+             xmin=18, xmax=206, ymin=0, ymax=1.15,
+             xlabel={\textcolor{ca}{T1} and \textcolor{cc}{T2} along the dashed line},
+             every axis label/.style={font=\scriptsize}]
+  \addplot[ca, thick] table[x=pos, y=t1] {figs/profile.dat};
+  \addplot[cc, thick] table[x=pos, y=t2] {figs/profile.dat};
+\end{axis}
+\end{tikzpicture}
+\end{column}
+\begin{column}{0.38\textwidth}
+\small
+Same anatomy, already scanned: use it as a \textbf{guide}.
+\[
+  \min_{\x}\ \tfrac12\|\Mo\Fo\So\x-\y\|^2 + \mathcal R(\x\mid\g)
+\]
+\begin{itemize}
+  \setlength{\itemsep}{5pt}
+  \item Edges are shared. Intensities are not: CSF is dark in T1, bright in T2.
+  \item Copied blindly, the guide's contrast ends up in $\x$.
+\end{itemize}
+\src{BOLD5000 subject CSI1, co-registered T1w / T2w, axial slice.}
+\end{column}
+\end{columns}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{The guide is not always clean}
+\centering
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{ccccc}
+\im{2.15cm}{t1} & \im{2.15cm}{t1_noisy5} & \im{2.15cm}{t1_noisy10} & \im{2.15cm}{t1_noisy15} &
+  \im{2.15cm}{t1_moved} \\
+\im{2.15cm}{t1_zoom} & \im{2.15cm}{t1_noisy5_zoom} & \im{2.15cm}{t1_noisy10_zoom} &
+  \im{2.15cm}{t1_noisy15_zoom} & \im{2.15cm}{t1_moved_zoom} \\
+\footnotesize clean & \footnotesize noise $\sigma=5$ & \footnotesize $\sigma=10$ &
+  \footnotesize $\sigma=15$ & \footnotesize moved $4^\circ$ \\[-1pt]
+& \multicolumn{3}{c}{\scriptsize\color{cb} on a 0--255 scale: the range MC-VarNet tests (Fig.~8)} &
+  \scriptsize not tested
+\end{tabular}
+
+\medskip
+\raggedright
+A guide prior has to decide \textbf{what to trust}: corruption copied into $\x$ is worse than no
+guide.
+\src{Bottom row: the ventricles, zoomed $4\times$.}
+\end{frame}
+
+%=============================================================================================
+\section{MC-VarNet}
+%=============================================================================================
+
+\begin{frame}{Notation}
+\footnotesize
+\centering
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}>{\centering\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{8.0cm}%
+                >{\raggedright\arraybackslash}p{2.4cm}@{}}
+\toprule
+symbol & meaning & paper writes \\
+\midrule
+$\x$,\ $\y$ & target image (T2) and its undersampled k-space & $x_1$,\ $k_{x_1}$ \\
+\fix{$\Mo,\Fo$} & mask (random lines, or a centre crop for SR), 2D Fourier transform
+  ($\So=\Id$) & $M$, $\mathcal F$ \\
+\fix{$\g$} & guide (PD or T1): fully sampled, registered & $\hat x_2$ \\
+$\Cm,\ \Um$ & common and unique parts of the guide, $\g\approx\Cm+\Um$ & $C$, $U$ \\
+\lrn{$\Am,\ \Bm$} & linear maps from $\x$ and from $\Cm$ into one feature space & $A$, $B$ \\
+$\z$ & the shared latent, $\z = \Am\x \approx \Bm\Cm$ & (not named) \\
+\lrn{$\mathcal R,\psi_2,\psi_3$} & priors on $\x$, $\Cm$, $\Um$ & same \\
+\stk{$\gamma,\lambda_i$} & coupling and prior weights & same \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{The prior first: split the guide}
+\begin{columns}[T]
+\begin{column}{0.5\textwidth}
+\[
+  \Phi(\x;\g) = \min_{\Cm,\Um}\
+  \underbrace{\tfrac12\|\Cm+\Um-\fix{\g}\|_2^2}_{\text{explain the guide}}
+  + \underbrace{\tfrac{\stk{\gamma}}{2}\|\lrn{\Am}\x-\lrn{\Bm}\Cm\|_2^2}_{\text{couple to target}}
+\]
+\[
+  \hspace{2.3cm}
+  + \underbrace{\stk{\lambda_2}\lrn{\psi_2}(\Cm)}_{\text{common}}
+  + \underbrace{\stk{\lambda_3}\lrn{\psi_3}(\Um)}_{\text{unique}}
+\]
+
+\medskip
+\small
+$\Cm$: what the guide shares with the target.\\
+$\Um$: the guide's own. \textbf{Only $\Cm$ reaches $\x$.}
+\end{column}
+\begin{column}{0.48\textwidth}
+\centering
+\begin{tikzpicture}[font=\small, >={Stealth[length=4.5pt, width=3.5pt]},
+                    box/.style={draw, rounded corners=2pt, minimum width=0.9cm,
+                                minimum height=0.7cm, thick}]
+  \node[box, ca] (g) at (0,0) {$\g$};
+  \node[box] (C) at (2.2,1.1) {$\Cm$};
+  \node[box] (U) at (2.2,-1.1) {$\Um$};
+  \node[box] (x) at (2.2,3.0) {$\x$};
+  \node[box, cc] (BC) at (4.3,1.1) {$\Bm\Cm$};
+  \node[box, cc] (Ax) at (4.3,3.0) {$\Am\x$};
+  \draw[->, thick] (g) -- (C);
+  \draw[->, thick] (g) -- (U);
+  \node[anchor=east, align=right, font=\scriptsize] at (0.9,0.85) {$\g\approx\Cm+\Um$};
+  \draw[->, thick, cc] (C) -- node[above, font=\scriptsize] {$\Bm$} (BC);
+  \draw[->, thick, cc] (x) -- node[above, font=\scriptsize] {$\Am$} (Ax);
+  \draw[<->, very thick, cmean] (Ax) -- node[right, align=left, font=\scriptsize]
+       {$\approx$ (weight $\gamma$)\\latent $\z$} (BC);
+  \node[anchor=west, font=\scriptsize, cc] at ($(U.east)+(0.15,0)$) {$\psi_3(\Um)$};
+  \node[anchor=north, font=\scriptsize, cc] at ($(C.south)+(0,-0.05)$) {$\psi_2(\Cm)$};
+  \node[anchor=north, font=\scriptsize, black!60, align=center] at ($(U.south)+(0,-0.05)$)
+       {no path to $\x$};
+  \draw[dashed, black!30, rounded corners] (3.4,0.4) rectangle (6.2,3.6);
+  \node[anchor=north east, font=\scriptsize, black!50] at (6.2,0.38) {feature space};
+\end{tikzpicture}
+\end{column}
+\end{columns}
+
+\vfill
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Why a linear transform: the latent is shared, the images are not}
+\centering
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{ccccc}
+\im{2.5cm}{t1} & \im{2.5cm}{t2} & \im{2.5cm}{t1_grad} & \im{2.5cm}{t2_grad} &
+  \im{2.5cm}{grad_overlay} \\
+\footnotesize T1 & \footnotesize T2 & \footnotesize $|\nabla\,\mathrm{T1}|$ &
+  \footnotesize $|\nabla\,\mathrm{T2}|$ & \footnotesize \textcolor{red!80!black}{T1} +
+  \textcolor{green!50!black}{T2} edges
+\end{tabular}
+
+\bigskip
+\raggedright
+\begin{itemize}
+  \setlength{\itemsep}{4pt}
+  \item $\x\approx\Cm$ is the wrong ask: the images differ. After a linear map per contrast they
+        can agree: $\Am\x\approx\Bm\Cm$.
+  \item $\Am=\Bm=\nabla$ already matches edge locations (yellow), but signs flip where contrast
+        inverts (CSF) and not at the scalp. So learn $\Am$, $\Bm$: convolutional dictionaries.
+\end{itemize}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{The full objective}
+\begin{align*}
+  \min_{\x,\Cm,\Um}\quad
+  &\underbrace{\tfrac12\|\fix{\Mo\Fo}\x-\fix{\y}\|_2^2}_{\text{target data}}
+  + \underbrace{\stk{\lambda_1}\lrn{\mathcal R}(\x)}_{\text{VarNet prior}} \\
+  +\ &\underbrace{\tfrac12\|\Cm+\Um-\fix{\g}\|_2^2
+  + \tfrac{\stk{\gamma}}{2}\|\lrn{\Am}\x-\lrn{\Bm}\Cm\|_2^2
+  + \stk{\lambda_2}\lrn{\psi_2}(\Cm)+\stk{\lambda_3}\lrn{\psi_3}(\Um)}_{\text{guide prior }
+  \Phi(\x;\,\g)}
+\end{align*}
+
+\small
+\begin{tabular}{@{}ll@{}}
+$\gamma=0$ & a single-coil E2E-VarNet: the guide is ignored. \\
+$\Um\equiv0$ & $\frac\gamma2\|\Am\x-\Bm\g\|^2$: copy every guide feature. \\
+$\psi_3=0$ & $\Um$ absorbs everything: \textbf{the guide drops out again.}
+\end{tabular}
+
+\medskip
+The split is set only by the learned priors $\psi_2,\psi_3$. Solved by half-quadratic splitting
+(appendix), unrolled for $T=4$.
+
+\vfill
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Two tasks, one architecture: only $\Mo$ changes}
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{ccc@{\hspace{14pt}}cc}
+\im{2.5cm}{mask_rec} & \im{2.5cm}{t2_zf} & & \im{2.5cm}{mask_sr} & \im{2.5cm}{t2_lr} \\
+\footnotesize $\Mo$: random lines & \footnotesize target input & &
+  \footnotesize $\Mo$: centre of k-space & \footnotesize target input \\[2pt]
+\multicolumn{2}{c}{\small\textbf{reconstruction}, $4\times$} & &
+  \multicolumn{2}{c}{\small\textbf{super-resolution}, $4\times$}
+\end{tabular}
+
+\bigskip
+\raggedright
+\begin{itemize}
+  \setlength{\itemsep}{3pt}
+  \item The guide is fully sampled and full resolution in both tasks; only the \emph{target}
+        is degraded.
+  \item One network is trained for each task. Nothing is super-resolved jointly.
+\end{itemize}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{One iteration}
+\begin{align*}
+  \x^{t+1} &= \x^t - \stk{\mu}\Big[\fix{\Fo^{H}\Mo}(\fix{\Mo\Fo}\x^t - \fix{\y})
+              + \stk{\gamma}\,\lrn{\Am}^{\!\top}(\lrn{\Am}\x^t - \lrn{\Bm}\Cm^t)
+              + \stk{\lambda_1}\lrn{\nabla\mathcal R}(\x^t)\Big] \\
+  \Cm^{t+1} &= (\Id + \stk{\gamma}\lrn{\Bm}^{\!\top}\lrn{\Bm} + \stk{\alpha}\Id)^{-1}
+              \big(\fix{\g} - \Um^t + \stk{\gamma}\lrn{\Bm}^{\!\top}\lrn{\Am}\x^t
+              + \stk{\alpha}\Pm^t\big) \\
+  \Um^{t+1} &= \big(\fix{\g} - \Cm^t + \stk{\beta}\Qm^t\big)/(1+\stk{\beta}) \\
+  \Pm^{t+1} &= \lrn{\mathcal N_C}(\Cm^{t+1}),\qquad \Qm^{t+1} = \lrn{\mathcal N_U}(\Um^{t+1})
+\end{align*}
+
+\small
+$\x$: a gradient step. $\Cm,\Um$: least squares in closed form. $\Pm,\Qm$: denoisers, the
+proximal maps of $\psi_2,\psi_3$ ($\alpha,\beta$: splitting weights).
+
+\medskip
+$\Cm$ is pulled three ways: to the guide ($\g-\Um$), to the target's features
+($\Bm^{\!\top}\Am\x$), to its denoised self ($\Pm$).
+
+\vfill
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{The $\x$-update is a VarNet cascade plus one term}
+\textbf{E2E-VarNet} ($\So=\Id$, image domain)
+\[
+  \x^{t+1} = \underbrace{\x^t - \lrn{\eta^t}\,\fix{\Fo^H\Mo}(\fix{\Mo\Fo}\x^t-\fix{\y})}_{\text{DC}}
+             - \underbrace{\lrn{\mathrm{CNN}^t}(\x^t)}_{\text{prior}}
+\]
+\textbf{MC-VarNet, as coded}
+\[
+  \x^{t+1} = \underbrace{\fix{\Fo^{-1}}\big[\fix{\y} + (\Id-\fix{\Mo})\fix{\Fo}\x^t\big]}_{
+             \text{hard DC}}
+  - \stk{\mu}\Big[\underbrace{\stk{\gamma}\lrn{D_x}\big(\lrn{E_x}\x^t-\lrn{E_c}\Cm^t\big)}_{
+             \text{guide term } \approx\,\gamma\Am^{\!\top}(\Am\x-\Bm\Cm)}
+  + \underbrace{\stk{\lambda_1}\lrn{\mathcal N_x}(\x^t)}_{\text{prior}}\Big]
+\]
+
+\small
+$\gamma=0$ gives back a single-coil VarNet. The guide enters only through one gradient,
+pulling $\x$'s features toward the common part's.
+
+\vfill
+\legendLF
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{What is learned and what is fixed: checked in the code}
+\scriptsize
+\centering
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{3.9cm}%
+                >{\raggedright\arraybackslash}p{6.0cm}@{}}
+\toprule
+in the objective & in the code (\texttt{VANet.py}) & status \\
+\midrule
+\fix{$\Mo$, $\Fo$, $\y$, $\g$} & \texttt{data\_consistency\_layer}, l.162 &
+  \fix{fixed}: physics and inputs \\
+\lrn{$\Am$, $\Bm$} & \texttt{E\_x}, \texttt{E\_c}, l.136, 142 &
+  \lrn{learned}; conv--ReLU--conv, so \textbf{not linear} \\
+\lrn{$\Am^{\!\top}$, $\Bm^{\!\top}$} & \texttt{D\_x}, \texttt{D\_c}, l.139, 145 &
+  \lrn{learned}, \textbf{untied} from $E_x$, $E_c$ \\
+\lrn{$(\Id+\gamma\Bm^{\!\top}\Bm+\alpha\Id)^{-1}$} & \texttt{T\_c}, l.148 &
+  \lrn{learned} conv--ReLU--conv \\
+\lrn{$\nabla\mathcal R$, prox $\psi_2$, prox $\psi_3$} &
+  \texttt{denoise\_x}, \texttt{\_c}, \texttt{\_u}, l.131 &
+  \lrn{learned} U-Nets, \textbf{shared over the 4 iterations} \\
+\lrn{initialization, output} & \texttt{init\_x}, \texttt{init\_c}, \texttt{map\_rec\_x} &
+  \lrn{learned} U-Nets; a $3{\times}3$ conv from 32 channels to 1 \\
+\stk{$\mu,\lambda_1,\gamma,\alpha,\beta$ (per $t$)} & Python lists, l.152--159 &
+  \stk{fixed} at $0.1, 1, 1, 1, 1$: never registered, so never trained \\
+\fix{DC step, $\Um$-update} & l.165, l.198 &
+  \fix{fixed}: hard replacement; $\Um=(\g+\Qm-\Cm)/2$ \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\raggedright
+\footnotesize Every operator is learned; every scalar is fixed.
+\src{github.com/lpcccc-cv/MC-VarNet @ c803aad, models/modules/VANet.py. Paper vs.\ code: appendix.}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Results: single-coil, $4\times$, brain}
+\begin{columns}[T]
+\begin{column}{0.47\textwidth}
+\footnotesize
+\centering
+\begin{tabular}{@{}lrcc@{}}
+\toprule
+PSNR (dB) & params & IXI-T2 & BraTS-T2 \\
+\midrule
+zero-filled & -- & 27.27 & 28.72 \\
+Restormer (single) & 26.1M & 35.79 & 38.15 \\
+MTrans (guided) & 86.1M & 39.48 & 34.02 \\
+Restormer* (concat) & 26.1M & 41.61 & 39.91 \\
+MC-VarNet-S & 1.4M & 42.18 & 41.60 \\
+MC-VarNet-L & 5.7M & \textbf{42.93} & \textbf{42.58} \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\raggedright
+Ablations: the split adds $0.4$\,dB (SR); repeating the image to 32 channels adds $2.3$\,dB
+(recon).
+\end{column}
+\begin{column}{0.5\textwidth}
+\centering
+\im{\linewidth}{paper_fig9}
+
+\vspace{1pt}
+{\scriptsize SR task: input, result, $\Cm$, $\Um$, guide}
+
+\medskip
+\small
+What the split learns: $\Cm$ carries the edges, $\Um$ the low-frequency contrast.
+\src{Table 2 and Fig.~9 of Lei et al. Guides: PD (IXI), T1 (BraTS).}
+\end{column}
+\end{columns}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Results: what it looks like}
+\centering
+\im{\textwidth}{paper_fig5}
+
+\medskip
+\raggedright
+\small
+Only MC-VarNet recovers the arrowed edge; every other net, guided or not, misses it.
+\src{Lei et al., Fig.~5: BraTS, $4\times$ reconstruction. Columns: guide, zero-filled, single-contrast
+nets, guided nets, MC-VarNet, ground truth.}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{A corrupted guide}
+\centering
+\im{0.9\textwidth}{paper_fig6}
+\vspace{-2pt}
+\begin{columns}[T]
+\begin{column}{0.46\textwidth}
+\centering
+\im{\linewidth}{paper_fig8}
+\end{column}
+\begin{column}{0.5\textwidth}
+\footnotesize
+\begin{itemize}
+  \setlength{\itemsep}{2pt}
+  \item Noisy guide, $\sigma$ from 5 to 15: MC-VarNet loses 4.3\,dB, the others 5.5--6\,dB.
+  \item A likely reason: noise in $\g$ is absorbed into $\Cm+\Um$, and the coupling sees only
+        $\Cm$, which is pulled toward its denoised copy $\Pm$.
+\end{itemize}
+\end{column}
+\end{columns}
+\src{Lei et al., Figs.~6 and 8 (BraTS). Red line: the best single-contrast net.}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Toward knee: PD guiding PDFS}
+\begin{itemize}
+  \setlength{\itemsep}{8pt}
+  \item The split fits the physics: water is shared ($\Cm$), fat is mostly the guide's own
+        ($\Um$).
+  \item No target-only residual: the $\ell_2$ coupling spreads a large local mismatch instead of
+        isolating it.
+  \item Needs coil maps $\So$, complex data, and trained weights $\gamma,\mu$.
+\end{itemize}
+
+\bigskip
+\begin{block}{Future work: an undersampled guide}
+MC-VarNet always has a fully sampled guide. For joint reconstruction, give the guide its own
+measurement: replace $\tfrac12\|\Cm+\Um-\g\|^2$ by $\tfrac12\|\Mo_g\Fo\So(\Cm+\Um)-\y_g\|^2$.
+\end{block}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Takeaways}
+\begin{enumerate}
+  \setlength{\itemsep}{7pt}
+  \item MC-VarNet $=$ E2E-VarNet $+$ a guide prior $\Phi(\x;\g)$.
+  \item $\Phi$ splits the guide, $\g\approx\Cm+\Um$, and ties only $\Cm$ to the target in a
+        learned feature space: $\Am\x\approx\Bm\Cm$.
+  \item The split is set only by the learned priors on $\Cm$ and $\Um$.
+  \item In the code every operator is learned and every scalar is fixed.
+\end{enumerate}
+\end{frame}
+
+%=============================================================================================
+\appendix
+\section*{Appendix}
+%=============================================================================================
+
+{\setbeamercolor{background canvas}{bg=black!85}
+\begin{frame}[standout]
+HQS: give each prior its own copy, then alternate.\\[8pt]
+{\normalsize Every closed form below becomes a layer.}
+\end{frame}}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Backup: half-quadratic splitting}
+\small
+Hard to minimize jointly: priors $\psi_2(\Cm)$, $\psi_3(\Um)$ on top of quadratics. HQS gives each
+prior its own copy, $\Pm\approx\Cm$, $\Qm\approx\Um$, tied by quadratic penalties:
+\[
+  \min_{\x,\Cm,\Um,\Pm,\Qm}\ \tfrac12\|\Mo\Fo\x-\y\|^2 + \tfrac12\|\Cm+\Um-\g\|^2
+  + \tfrac\gamma2\|\Am\x-\Bm\Cm\|^2
+  + \tfrac\alpha2\|\Pm-\Cm\|^2 + \tfrac\beta2\|\Qm-\Um\|^2
+\]
+\[
+  \hspace{6cm} + \lambda_1\mathcal R(\x) + \lambda_2\psi_2(\Pm) + \lambda_3\psi_3(\Qm)
+\]
+\begin{itemize}
+  \setlength{\itemsep}{3pt}
+  \item $\alpha,\beta\to\infty$ gives back the original problem. In the unrolled net they are
+        per-iteration weights (fixed at 1 in the code).
+  \item Alternate: $\x$ (gradient step), then $\Cm,\Um$ (quadratic, closed form), then $\Pm,\Qm$
+        (proximal maps):
+\end{itemize}
+\[
+  \Pm^{t+1} = \arg\min_{\Pm}\ \tfrac\alpha2\|\Pm-\Cm^{t+1}\|^2 + \lambda_2\psi_2(\Pm)
+  = \mathrm{prox}_{(\lambda_2/\alpha)\psi_2}(\Cm^{t+1}) \approx \mathcal N_C(\Cm^{t+1})
+\]
+Same for $\Qm$ with $\mathcal N_U$: plug-and-play, the denoiser is the prior.
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Backup: the closed forms}
+\small
+\textbf{$\Cm$-step.} Set the gradient of
+$\tfrac12\|\Cm+\Um^t-\g\|^2+\tfrac\gamma2\|\Am\x^t-\Bm\Cm\|^2+\tfrac\alpha2\|\Pm^t-\Cm\|^2$
+to zero:
+\[
+  (\Id+\gamma\Bm^{\!\top}\Bm+\alpha\Id)\,\Cm = \g-\Um^t+\gamma\Bm^{\!\top}\Am\x^t+\alpha\Pm^t.
+\]
+A convolutional $\Bm$ makes the inverse costly; the net replaces it with the learned
+$\mathcal T_c$ (FTL).
+
+\medskip
+\textbf{$\Um$-step.} From $\tfrac12\|\Cm^t+\Um-\g\|^2+\tfrac\beta2\|\Qm^t-\Um\|^2$:
+\[
+  \Um^{t+1} = (\g-\Cm^t+\beta\Qm^t)/(1+\beta).
+\]
+
+\medskip
+\textbf{$\x$-step.} One gradient step of size $\mu$ on the terms in $\x$, with
+$\nabla\mathcal R\approx\mathcal N_x$:
+\[
+  \x^{t+1} = \x^t - \mu\big[\Fo^H\Mo(\Mo\Fo\x^t-\y) + \gamma\Am^{\!\top}(\Am\x^t-\Bm\Cm^t)
+             + \lambda_1\mathcal N_x(\x^t)\big].
+\]
+Jacobi order: $\Cm^{t+1}$ uses $\x^t$, not $\x^{t+1}$.
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Backup: the forward pass as coded (\texttt{VANet.forward})}
+\begin{columns}[T]
+\begin{column}{0.56\textwidth}
+\footnotesize
+\begin{algorithmic}[1]
+  \State $\x\gets$ zero-filled target, repeated to 32 channels; same for $\g$
+  \State $\x\gets\mathcal N_{\mathrm{init},x}(\x)$,\ $\Cm\gets\mathcal N_{\mathrm{init},c}(\g)$
+  \State $\Um\gets\g-\Cm$,\ $\Pm\gets\Cm$,\ $\Qm\gets\Um$
+  \For{$t=1,\dots,4$}
+    \State $\x_{\mathrm{dc}}\gets\Fo^{-1}[\y+(\Id-\Mo)\Fo\x]$
+    \State $\bm r\gets\gamma D_x(E_x\x-E_c\Cm)+\lambda_1\mathcal N_x(\x)$
+    \If{$t<4$}
+      \State $\Cm'\gets\mathcal T_c(\g-\Um+\gamma D_c E_x\x+\alpha\Pm)$
+      \State $\Um\gets(\g+\beta\Qm-\Cm)/(1+\beta)$
+      \State $\Cm\gets\Cm'$;\ $\Pm\gets\mathcal N_C(\Cm)$;\ $\Qm\gets\mathcal N_U(\Um)$
+    \EndIf
+    \State $\x\gets\x_{\mathrm{dc}}-\mu\,\bm r$
+  \EndFor
+  \State \Return $\mathrm{conv}_{3\times3}(\x)$ \Comment{32 channels to 1}
+\end{algorithmic}
+\end{column}
+\begin{column}{0.41\textwidth}
+\small
+\begin{itemize}
+  \setlength{\itemsep}{4pt}
+  \item $\mu=0.1$; $\lambda_1=\gamma=\alpha=\beta=1$, never trained.
+  \item The last iteration skips the $\Cm,\Um$ updates: only $\x$ is returned.
+  \item Loss: L1 on the target. Adam, lr $10^{-4}$, cosine schedule; batch 6, $256^2$ crops.
+  \item Data: magnitude PNGs, k-space by FFT, single coil, one fixed mask (seed 42).
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Backup: the modules in the paper's figure}
+\small
+\begin{itemize}
+  \setlength{\itemsep}{5pt}
+  \item \textbf{Initialization block}: two U-Nets give $\x^0$, $\Cm^0$; then
+        $\Um^0=\g-\Cm^0$, $\Pm^0=\Cm^0$, $\Qm^0=\Um^0$.
+  \item \textbf{DCL} (data consistency layer): the k-space part of the $\x$-update.
+  \item \textbf{DRL} (detail refinement layer): image-domain branch,
+        $\mu(\gamma D_x(E_x\x-E_c\Cm)+\lambda_1\mathcal N_x(\x))$.
+  \item \textbf{Update C}: $\mathcal T_c(\g-\Um+\gamma D_cE_x\x+\alpha\Pm)$, then
+        denoiser C.
+  \item \textbf{Update U}: closed form, then denoiser U.
+  \item \textbf{WAL} (weighted average layer): channels back to one image.
+  \item \textbf{Channel expansion}: the image is repeated to 32 channels before the loop; DC
+        acts on each channel.
+\end{itemize}
+\end{frame}
+
+%---------------------------------------------------------------------------------------------
+\begin{frame}{Backup: where the paper and the code disagree}
+\small
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{Scalar weights}: written per iteration ($\mu^t,\gamma^t,\alpha^t,\beta^t$);
+        never trained in the code (plain Python lists). $\mu_c$ is unused.
+  \item \textbf{$\Am$, $\Bm$}: one $3{\times}3$ conv in the paper; conv--ReLU--conv in the code,
+        with untied ``transposes''.
+  \item \textbf{Data consistency}: soft step $\kk-\mu\Mo(\kk-\y)$ in the paper; hard replacement in
+        the code.
+  \item \textbf{Refinement sign}: added in Eq.~(10)--(11), subtracted in Eq.~(7) and in the code.
+  \item \textbf{Loss}: the paper adds $0.1\|\Cm+\Um-\g\|_1$; the released code trains on the target
+        only.
+  \item \textbf{Output layer}: weighted channel average in the paper; a $3{\times}3$ conv in the code.
+  \item \textbf{Size}: only MC-VarNet-S (32 channels) is released.
+\end{enumerate}
+\end{frame}
+
+%=============================================================================================
+
+\end{document}

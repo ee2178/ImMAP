@@ -504,6 +504,18 @@ MODELS["tgvn_c6_ownmaps"] = dict(
     MODELS["tgvn_c6"], model=dict(MODELS["tgvn_c6"]["model"], params=dict(
         MODELS["tgvn_c6"]["model"]["params"], use_smaps=False, output="magnitude")))
 
+# FULL-SIZE TGVN (2026-12-08): tgvn_c6_ownmaps at the published knee size -- 14 cascades,
+# 21 chans (upstream slurm_files: main_fastmri.py --num-casc 14 --num-chans 21; sens net 8 chans,
+# 4 pools, their default), ~94M parameters against tgvn_c6's 29.9M and ~3.2x its compute per step.
+# Its own coil maps (no "_ownmaps" in the name: estimating them is TGVN's default, TGVN_1S).
+# Trained under THIS protocol (vlow AWGN, offline-SENSE target, magnitude loss, the grid's schedule),
+# not upstream's recipe, so it is the like-for-like ceiling for GuideSplit (2.8M) at R8 g1.
+#     MODELS="tgvn_full" SUPPORT_MASK=1 sbatch --export=ALL bigpurple/guided_recon_knee.sbatch
+TGVN_FULL_SIZE = dict(TGVN_SIZE, num_cascades=14, chans=21)
+MODELS["tgvn_full"] = dict(
+    MODELS["tgvn_c6_ownmaps"], model=dict(MODELS["tgvn_c6_ownmaps"]["model"], params=dict(
+        MODELS["tgvn_c6_ownmaps"]["model"]["params"], **TGVN_FULL_SIZE)))
+
 # SSDU LOSS (2026-11-23; training/ssdu.py, training.kspace_loss): the same three nets trained
 # without an image-domain loss -- each step the acquired k-space is split into input points and
 # held-out points, and the loss is SSDU's normalized l1 + l2 on the held-out multicoil k-space
