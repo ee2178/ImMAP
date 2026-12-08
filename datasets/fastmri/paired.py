@@ -228,7 +228,11 @@ class PairedKneeDataset(Dataset):
                                          ).to(torch.complex64)
 
         C, H, W = kspace.shape
-        rss = ifftc(kspace).abs().pow(2).sum(dim=0, keepdim=True).sqrt()      # (1, H, W)
+        # the RSS image only when something reads it (the rss target, the rss organ mask): it is
+        # a full multicoil FFT, ~26 of a ~94 ms item (2026-12-07, .claude_bench/bench_loader.py)
+        rss = None
+        if self.target == "rss" or self.organ_mask_source == "rss":
+            rss = ifftc(kspace).abs().pow(2).sum(dim=0, keepdim=True).sqrt()  # (1, H, W)
         if self.target == "sense":
             with h5py.File(map_path, "r") as f:
                 smaps = torch.from_numpy(f["smaps"][sl]).to(torch.complex64)

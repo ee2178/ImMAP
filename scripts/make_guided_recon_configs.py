@@ -1057,6 +1057,13 @@ def grid_cells(r, tags):
         return out
 
 
+# DataLoader workers per run (2026-12-07; was 8). The paired loader needs ~1 item per step and 4
+# workers deliver ~5x that; at 8 (x 4 torch threads each) they starve the training process on its
+# 16 CPUs -- the online ESPIRiT's host-side work slowed 45%, an LPDSNet guide step 0.234 -> 0.289 s
+# on one A100 (.claude_bench/bench_lpds.py; batches never waited at 2, 4 or 8). Speed only.
+LOADER_WORKERS = 4
+
+
 def _data(split, base_split, pad_multiple):
     keep = ("batch_size", "start_slice", "end_slice", "organ_mask_source")
     return {"name": "fastmri_paired",
@@ -1070,7 +1077,7 @@ def _data(split, base_split, pad_multiple):
             "target": TARGET,
             "smap_root": PDFS_MAPS,
             "pad_multiple": pad_multiple,
-            "num_workers": 8}
+            "num_workers": LOADER_WORKERS}
 
 
 # ONE tau for every bridge cell (--tau; the launchers' TAU), e.g. to compare starting points at
