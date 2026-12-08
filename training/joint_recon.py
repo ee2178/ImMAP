@@ -282,9 +282,10 @@ def train_joint_recon(
                             dict(meas, kspace_type=val_kspace_type or kspace_type),
                             val_noise_std, val_seed, guide_val_offset, metric_range, wandb,
                             global_step, epoch, use_organ_mask)
-            print(f"[epoch {epoch}] val target PSNR {val['psnr']:.2f} dB (zf {val['zf_psnr']:.2f})"
-                  f", guide PSNR {val['guide_psnr']:.2f} dB (zf {val['guide_zf_psnr']:.2f}) "
-                  f"-- {time.time() - t_val:.0f}s")
+            head = ("val" if guide_only else
+                    f"val target PSNR {val['psnr']:.2f} dB (zf {val['zf_psnr']:.2f}),")
+            print(f"[epoch {epoch}] {head} guide PSNR {val['guide_psnr']:.2f} dB "
+                  f"(zf {val['guide_zf_psnr']:.2f}) -- {time.time() - t_val:.0f}s")
             if save_ckpt_fn and math.isfinite(val[best_key]) and val[best_key] > best_val_psnr:
                 best_val_psnr = val[best_key]
                 save_ckpt_fn(bestval_path, model=net, step=global_step,
@@ -360,6 +361,10 @@ def _validate(net, loader, device, meas, noise_std, seed, guide_offset, metric_r
                             organ if use_organ_mask else None, metric_range, epoch, meas)
     net.train()
     res = {k: v / max(n, 1) for k, v in acc.items()}
+    if meas.get("guide_only", False):
+        # no target reconstruction: its metrics are not 0, they do not exist -- logging zeros put
+        # a flat val/psnr = 0 line beside the target runs in every val/psnr chart (2026-12-07)
+        res = {k: v for k, v in res.items() if k.startswith("guide_")}
     if wandb:
         log = {f"val/{k}": v for k, v in res.items()}
         if panel is not None and hasattr(wandb, "Image"):

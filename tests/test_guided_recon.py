@@ -1786,6 +1786,8 @@ def test_train_joint_recon_guide_only():
             logged = {k: v for c in wb.calls for k, v in c.items()}
             assert logged["train/loss_target"] == 0.0 and logged["train/loss_guide"] > 0
             assert "val/guide_psnr" in logged
+            for k in ("val/psnr", "val/ssim", "val/zf_psnr", "val/zf_ssim"):
+                assert k not in logged, k                     # no target: no target metrics
             ck = torch.load(os.path.join(d, "net_bestval.ckpt"), weights_only=False)
             assert abs(ck["best_val_loss"] + logged["val/guide_psnr"]) < 1e-4
             raises(ValueError, lambda: train_joint_recon(
