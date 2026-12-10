@@ -1,5 +1,5 @@
-% GuideSplit, written as simply as possible: the objective, how the guide enters, and how it differs
-% from LGGS. Notation of LPDSNet (arXiv 2504.15390) and LGGS (arXiv 2610.22643).
+% GuideSplit, written as simply as possible: the objective (analysis sparsity on x plus a choice of
+% l1 or l2 similarity to a shared latent), how the guide enters, and how it differs from LGGS. Notation of LPDSNet (arXiv 2504.15390) and LGGS (arXiv 2610.22643).
 % Implementation details: notes/guide_split_objective.md and models/guide_split.py.
 \documentclass[11pt]{article}
 \usepackage[a4paper, margin=2.4cm]{geometry}
@@ -28,55 +28,89 @@
 \newcommand{\prox}{\operatorname{prox}}
 \newcommand{\sign}{\operatorname{sign}}
 \newcommand{\GGT}{\operatorname{GGT}}
+\newcommand{\D}{\mathcal{D}}
 \newcommand{\g}[1]{\textcolor{RoyalBlue}{#1}}   % where the guide enters
 
 \begin{document}
 
 {\Large\bfseries GuideSplit: a shared latent between target and guide}\\[3pt]
 {\small Target $\x$, guide image $\g{\w}$ (in \g{blue} wherever it enters), latent $\s$.
-Notation of LPDSNet [1] and LGGS [2].}
+Notation of LPDSNet [1] and LGGS [2]. Updated 2026-12-10: analysis sparsity on $\x$, and a choice of
+$\ell_1$ or $\ell_2$ similarity penalty.}
 
 \section*{The objective}
 
 \begin{equation*}
 \min_{\x,\,\s}\;
 \tfrac12\|\y-\E\x\|_2^2
-\;+\;\lambda_t\,\|\AtH\x-\Kt\s\|_1
-\;+\;\lambda_g\,\|\g{\AgH\w}-\Kg\s\|_1
-\;+\;\tau\,\psi(\s;\g{\vv})
+\;+\;\underbrace{\lambda_x\,\|\AtH\x\|_1}_{\text{LPDSNet's prior}}
+\;+\;\underbrace{\rho_t\big(\AtH\x-\Kt\s\big)
+\;+\;\rho_g\big(\g{\AgH\w}-\Kg\s\big)}_{\text{similarity to the shared latent}}
+\;+\;\underbrace{\tau\,\psi(\s;\g{\vv})}_{\text{LGGS's prior}}
 \end{equation*}
+with the similarity penalty $\rho_c$ ($c\in\{t,g\}$) one of
+\[
+  \textbf{$\ell_1$--$\ell_1$:}\quad \rho_c(\bm r)=\lambda_c\|\bm r\|_1
+  \qquad\qquad
+  \textbf{$\ell_1$--$\ell_2$:}\quad \rho_c(\bm r)=\tfrac{\mu_c}{2}\|\bm r\|_2^2 .
+\]
+The name reads (penalty on the codes)--(penalty on their mismatch with the latent), as in Mota et al.\ [3].
 
 \begin{itemize}[leftmargin=1.2em]
   \item $\AtH,\ \AgH$: analysis convolutions, one per contrast, as in LPDSNet.
-  \item $\s$: a low-dimensional latent (32 channels) on the code grid, \emph{shared} by both contrasts.
+  \item $\lambda_x\|\AtH\x\|_1$: LPDSNet's analysis sparsity, on the target's own codes. It holds
+        whether or not the guide explains them, so the target keeps a prior that is known to work
+        when the guide is no help.
+  \item $\s$: a latent of $M_s$ channels on the code grid, \emph{shared} by both contrasts.
   \item $\Kt,\ \Kg$: $1\times1$ convolutions. At each pixel, the latent predicts both contrasts' codes linearly.
   \item $\psi(\s;\g{\vv})$: LGGS's guided group norm [2, Eq.\ 9], applied to the latent, with the guide
         projected into it, $\g{\vv}=\Kg^H\g{\AgH\w}$.
-  \item $\lambda_t,\ \lambda_g,\ \tau$: thresholds, affine in the estimated noise level,
-        $\bm\lambda=\bm\lambda_0+\bm\lambda_1\hat\sigma$, as in LPDSNet.
+  \item $\lambda_x,\ \lambda_c,\ \tau$: thresholds, affine in the estimated noise level,
+        $\bm\lambda=\bm\lambda_0+\bm\lambda_1\hat\sigma$, as in LPDSNet; $\mu_c\ge0$ learned per channel.
 \end{itemize}
+The whole prior fuses three known ones: LPDSNet's (sparse codes of $\x$), LGGS's (a guided group norm,
+here on $\s$), and MC-VarNet's [4] (each contrast = a common part + its own part).
 
 \section*{The intuition}
 
-Each contrast's codes split into a part the latent explains and a sparse remainder:
+Each contrast's codes split into a part the latent explains and a remainder:
 \[
   \AtH\x=\underbrace{\Kt\s}_{\text{shared}}+\underbrace{\bm r_t}_{\text{target only}},
   \qquad
-  \g{\AgH\w}=\underbrace{\Kg\s}_{\text{shared}}+\underbrace{\bm r_g}_{\text{guide only}},
-  \qquad \bm r_t,\ \bm r_g \text{ sparse.}
+  \g{\AgH\w}=\underbrace{\Kg\s}_{\text{shared}}+\underbrace{\bm r_g}_{\text{guide only}}.
 \]
 The guide is fully sampled, so the guide term pins $\s$ to the guide's content. The target term then
-says: \emph{the target's codes are the guide's content, mapped through $\Kt$, plus a few differences.}
-This is MC-VarNet's $C$/$U$ split (common and unique parts), written as a sparse prior.
+says: \emph{the target's codes are close to the guide's content mapped through $\Kt$}, and
+$\lambda_x$ says \emph{and they are sparse}. The two penalties differ in what ``close'' means.
 
-\textbf{Why $\ell_1$ on the difference, not MC-VarNet's $\ell_2$.} The $\ell_1$ prox shrinks toward the
-prediction $\p=\Kt\s$ by at most $\lambda$:
-\[
-  \prox_{\lambda\|\cdot-\p\|_1}(\uu)=\p+\soft(\uu-\p,\ \lambda).
-\]
-Where target and guide agree ($|\uu-\p|<\lambda$), the code snaps to the guide's prediction. Where they
-disagree, the pull toward it is capped at $\lambda$. An $\ell_2$ penalty pulls by a fixed fraction of the
-mismatch instead, so a large real difference (fat bright in PD, suppressed in PDFS) gets pulled hardest.
+\section*{The choice: $\ell_1$ or $\ell_2$ similarity}
+
+Per code, the target sees $\lambda_x|u|+\rho_t(u-p)$, with $p=\Kt\s$ the guide's prediction. For a
+real scalar, its prox is
+\begin{itemize}[leftmargin=1.2em]
+  \item \textbf{$\ell_1$--$\ell_2$:}\quad
+        $\prox(u)=\soft\!\big(\tfrac{u+\mu_t p}{1+\mu_t},\ \tfrac{\lambda_x}{1+\mu_t}\big)$:
+        pull toward $p$ by a fixed fraction, then shrink toward $0$.
+  \item \textbf{$\ell_1$--$\ell_1$:}\quad two dead zones, $u\in[-\lambda_x-\lambda_t,\ \lambda_x-\lambda_t]\mapsto0$
+        and $u\in[p+\lambda_x-\lambda_t,\ p+\lambda_x+\lambda_t]\mapsto p$ (for $p\ge0$); elsewhere $u$
+        shifts by $\pm\lambda_x\pm\lambda_t$. The code snaps to $0$ \emph{or exactly to the guide's value}.
+\end{itemize}
+
+\begin{center}
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{p{0.23\linewidth}|p{0.33\linewidth}|p{0.33\linewidth}}
+ & $\ell_1$--$\ell_1$ & $\ell_1$--$\ell_2$\\\hline
+mismatch model & sparse: target and guide agree exactly on most codes & Gaussian: small differences everywhere\\
+large real difference (fat in PD, suppressed in PDFS) & pull capped at $\lambda_t$; the guide cannot drag the code & pull grows with the mismatch, but $\lambda_x$ still keeps the code sparse\\
+theory [3] & needs markedly fewer measurements than $\ell_1$ alone when the side information is good & gains little over $\ell_1$ alone\\
+in the network & a clip dual per term (nonlinear) & a linear dual, $\mu/(1+\mu)$: nothing to clip\\
+precedent & Mota et al.\ [3] & MC-VarNet [4]; the more natural similarity
+\end{tabular}
+\end{center}
+Mota et al.'s bounds are for a fixed side signal and one sparsifying basis, not a learned, unrolled
+net, so they motivate $\ell_1$--$\ell_1$ rather than predict its result. In our earlier $\ell_2$ cells
+(without $\lambda_x$), the latent size mattered ($M_s=169$ beat $32$); which coupling wins with
+$\lambda_x$ in place is the open experiment.
 
 \section*{Versus LGGS}
 
@@ -91,7 +125,7 @@ The guide only raises the energy $\bm{\mathcal E}$, so it changes \emph{how much
 \renewcommand{\arraystretch}{1.3}
 \begin{tabular}{l|l}
 LGGS & guide sets the threshold's \textbf{level}: how much to shrink, toward $0$\\
-GuideSplit & guide also sets its \textbf{centre}: shrink toward $\p=\Kt\s$
+GuideSplit & guide also sets a \textbf{target value}: pull toward $\p=\Kt\s$ (and, $\ell_1$--$\ell_1$, snap to it)
 \end{tabular}
 \end{center}
 So LGGS's guide can \emph{protect} a target code but never \emph{supply} one: it contributes no sign,
@@ -99,32 +133,49 @@ phase or value. GuideSplit's guide supplies a value, $\Kt\s$.
 
 \section*{The network}
 
-One primal--dual (Condat--V\~u) step per layer, as in LPDSNet [1, Eq.\ 12], with
-$\Pi_\lambda(\z)=\sign(\z)\min(|\z|,\lambda)$ and $\tilde{\ }$ the usual extrapolation:
+One primal--dual (Condat--V\~u) step per layer, as in LPDSNet [1, Eq.\ 12], with $\tilde{\ }$ the usual
+extrapolation. Each $\ell_1$ term gets a clip dual and each $\ell_2$ term a linear one:
+\[
+  \Pi_\lambda(\z)=\sign(\z)\min(|\z|,\lambda),
+  \qquad
+  \D_c(\z)=\begin{cases}\Pi_{\lambda_c}(\z) & \ell_1\text{--}\ell_1\\[2pt] \frac{\mu_c}{1+\mu_c}\,\z & \ell_1\text{--}\ell_2\end{cases}
+\]
 \begin{align*}
-\z_g &\leftarrow \Pi_{\lambda_g}\big(\z_g+\g{\AgH\w}-\Kg\tilde\s\big)
+\z_g &\leftarrow \D_g\big(\z_g+\g{\AgH\w}-\Kg\tilde\s\big)
   && \text{guide's mismatch with the latent}\\
 \s &\leftarrow \s-\eta_s\big(\z_s-\Kt^H\z_t-\Kg^H\z_g\big)
   && \text{latent moves to explain both}\\
 \z_s &\leftarrow \GGT^*_{\tau}\big(\z_s+\tilde\s;\ \g{\vv}\big)
   && \text{LGGS prior on the latent}\\
-\z_t &\leftarrow \Pi_{\lambda_t}\big(\z_t+\AtH\tilde\x-\Kt\tilde\s\big)
+\z_t &\leftarrow \D_t\big(\z_t+\AtH\tilde\x-\Kt\tilde\s\big)
   && \text{target's mismatch with the latent}\\
-\x &\leftarrow \x-\eta\big(\E^H(\E\x-\y)+\Bt\z_t\big)
+\z_x &\leftarrow \Pi_{\lambda_x}\big(\z_x+\AtH\tilde\x\big)
+  && \text{LPDSNet prior on the target's codes}\\
+\x &\leftarrow \x-\eta\big(\E^H(\E\x-\y)+\Bt(\z_t+\z_x)\big)
   && \text{data step}
 \end{align*}
 The guide reaches the target along $\g{\w}\to\z_g\to\s\to\z_t\to\x$. The latent starts at
-$\s^{(0)}=\g{\vv}$.
+$\s^{(0)}=\g{\vv}$. The two penalties on the target's codes get separate duals, so the network never
+needs the joint prox above; the data step reads their sum. Without $\lambda_x$ ($\z_x\equiv0$) this is
+the original GuideSplit; with the $\ell_2$ coupling the only nonlinear steps are $\Pi_{\lambda_x}$ and
+$\GGT^*$.
 
 \vfill
 {\footnotesize
-\textbf{Left out for simplicity.} Each $\Kt\s,\ \Kg\s$ is also scaled by a learned per-pixel gate,
-nearly constant in the trained net. The adjoints $\Kt^H,\ \Kg^H$ and $\Bt$ are learned, untied from
-their forward maps. Details: \texttt{notes/guide\_split\_objective.md}, \texttt{models/guide\_split.py}.
+\textbf{Left out for simplicity.} The adjoints $\Kt^H,\ \Kg^H$ and $\Bt$ are learned, untied from
+their forward maps. In code: \texttt{residual="l1"|"l2"} picks $\rho_c$ and \texttt{code\_l1=True}
+adds $\lambda_x$. Each $\Kt\s,\ \Kg\s$ can also be scaled by a learned per-pixel gate, nearly
+constant in trained nets and being tested without (\texttt{gate=False}); $\Kt,\Kg$ and, guided,
+$\AgH$ can be shared across layers as LGGS shares its maps (\texttt{tie\_K}, \texttt{tie\_A\_g}).
+Details: \texttt{notes/guide\_split\_objective.md}, \texttt{models/guide\_split.py}.
 
 [1] N.~Janjušević, A.~Khalilian-Gourtani, Y.~Wang, L.~Feng. Learned primal dual splitting for
 self-supervised noise-adaptive MRI reconstruction. ISBI 2025, arXiv:2504.15390.\par
 [2] N.~Janjušević, H.~Chandarana, Y.~Wang, L.~Feng. LGGS: Longitudinal MRI reconstruction via guided
-group sparsity. arXiv:2610.22643, 2026.}
+group sparsity. arXiv:2610.22643, 2026.\par
+[3] J.~F.~C.~Mota, N.~Deligiannis, M.~R.~D.~Rodrigues. Compressed sensing with prior information:
+strategies, geometry, and bounds. IEEE Trans.\ Inf.\ Theory 63(7), 2017. arXiv:1408.5250.\par
+[4] Lei et al. MC-VarNet: a common/unique decomposition of the reference contrast. ICCV 2023.
+github.com/lpcccc-cv/MC-VarNet.}
 
 \end{document}

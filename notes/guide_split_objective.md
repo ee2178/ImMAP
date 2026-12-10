@@ -284,3 +284,28 @@ decided which pixels the latent pooled over.
   attention proxes per layer.
 - **Cell**: `guide_split_joint_sym`, which is guide_split_joint plus sym_keys. Run it at g2/g4 next to
   guide_split_joint and TGVN.
+
+## The fused prior: analysis sparsity on x, l1 or l2 similarity (2026-12-10)
+
+The preferred objective now keeps LPDSNet's prior on the target's own codes, whatever the coupling:
+
+    min_{x,s}  ½‖y − E x‖² + λ_x ‖A_t x‖₁ + ρ_t(A_t x − K_t s) + ρ_g(A_g g − K_g s) + τ R(s; g)
+
+with the similarity penalty ρ_c one of
+- **l1–l1** (`residual="l1"`, `code_l1=True`): ρ_c = λ_c ‖·‖₁. Mota, Deligiannis & Rodrigues
+  (IEEE TIT 63(7), 2017; arXiv 1408.5250): with good side information it needs far fewer
+  measurements than l1 alone. Per code, its prox snaps to 0 or exactly to the guide's prediction
+  K_t s; a large real difference is pulled by at most λ_t.
+- **l1–l2** (`residual="l2"`, `code_l1=True`): ρ_c = (μ_c/2) ‖·‖². MC-VarNet's similarity, the more
+  natural one; in Mota's analysis it gains little over l1 alone. Its duals are linear shrinks
+  μ/(1+μ), so the only nonlinear steps are the clip on z_x and R(s)'s guided group threshold.
+
+Why keep λ_x: the target keeps a prior known to work (LPDSNet) where the guide explains nothing, and
+under l2 coupling it is what keeps the codes sparse against a pull that grows with the mismatch.
+In the net, λ_x gets its own clip dual, z_x ← clip_{λ_x}(z_x + A_t x̄), and the x-step reads
+B_t(z_t + z_x); joint recon adds λ‖A_g g‖₁ with z_gx. The one-page statement of the objective, the two
+proxes and the network is `notes/mcvarnet/guide_split_objective.tex` (PDF beside it).
+
+Experiments (Ms 32, g1, one change per step from guide_split_ms32_dualcdl): `_tied` (K's and A_g
+shared across layers, LGGS-style, 2.84M → 1.10M params), `_tied_nogate`, then `_tied_nogate_l1x`
+(l1–l1) and `_tied_nogate_l2x` (l1–l2). Earlier l2 cells without λ_x: Ms 169 beat Ms 32 by ~0.2 dB.
