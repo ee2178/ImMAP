@@ -50,6 +50,7 @@ from physics.mask import resolve_acs_lines
 from operators.fourier import ifftc
 from training.common import (apply_loss_mask, embed_for_net, get_lr, prepare_measurement,
                              save_ckpt)
+from training.cuda_graphs import StepGraphs, enabled as cuda_graphs_enabled
 from training.forward_op import fixed_val_subset
 from training.losses import LOSS_REGISTRY
 from training.metrics import compute_metrics
@@ -91,12 +92,16 @@ def guide_maps(side_guide, ref_maps, *, guide_acs_lines, online_smaps, online_sm
 def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center_frac,
              adjust_accel, kspace_type, noise_std, noise_dist, online_smaps, online_smaps_kws,
              guide_R, guide_acs_lines, guide_mask_dist, guide_offset, guide_smaps="target",
-             generator=None, guide_only=False):
+             generator=None, guide_only=False, parts=None):
     """One batch -> (y, E, T, sigma_n, side_guide, x_star, g_star, x_zf, g_zf, organ_mask, E_g).
 
     guide_smaps "target": the guide shares the target's maps and the net builds its operator
     from the side k-space (E_g None). "online": the guide's own maps from its ACS block
-    (`guide_maps`), E_g built here on them, and g*, g_zf combined with them too."""
+    (`guide_maps`), E_g built here on them, and g*, g_zf combined with them too.
+
+    `parts`: a dict to fill with the raw tensors E and E_g are built from ("mask", "maps",
+    "mask_g", "maps_g") and the batch's "pad_hw" -- what a CUDA-graphed step rebuilds its
+    operators from (training/cuda_graphs.py)."""
     kspace, smaps, image, organ, pad_hw, side = _unpack(batch)
     if side is None or isinstance(side, dict):
         raise ValueError("joint_recon needs a paired loader with ONE side slice (guide_slices 1)")
@@ -142,6 +147,10 @@ def _measure(batch, net, device, *, R, acs_lines, mask_dist, mask_offset, center
     g_zf = Sense(maps_g).adjoint(ifftc(side_guide)) if side_guide.dim() == 4 else None
     sigma = torch.as_tensor(sigma_n, device=device, dtype=torch.float32).reshape(-1, 1, 1, 1)
     organ = organ.to(device, non_blocking=True)
+    if parts is not None:
+        parts.update(mask=mask, maps=maps, pad_hw=pad_hw)
+        if E_g is not None:
+            parts.update(mask_g=mask_g, maps_g=maps_g)
     return y, E, T, sigma, side_guide, image, g_star, E0.adjoint(y), g_zf, organ, E_g
 
 
@@ -193,6 +202,9 @@ def train_joint_recon(
     guide_mask_dist="uniform", guide_val_offset=0,
     guide_smaps="target",            # "online": the guide's own maps from its ACS (_measure)
     guide_only=False,                # train an unguided net on the guide alone (module doc)
+    # CUDA graphs (training/cuda_graphs.py): forward + losses + backward + clip replayed from one
+    # graph per input shape. Same steps to fp roundoff; IMMAP_CUDA_GRAPHS=1|0 overrides.
+    cuda_graphs=False,
     # ---- paths (cfg["paths"]) ----
     save_dir=None, ckpt=None, save_ckpt_fn=save_ckpt,
 ):
@@ -226,6 +238,44 @@ def train_joint_recon(
     if val_loader is not None and val_slices:
         val_loader = fixed_val_subset(val_loader, int(val_slices), int(val_seed or 0))
 
+    graphs = None
+    if cuda_graphs_enabled(cuda_graphs, device):
+        graphs = StepGraphs(net, clip_grad)
+        print("[joint_recon] CUDA graphs: ON (one graph per input shape)")
+
+    def graphed_step(y, sigma, sg, x_star, g_star, organ, parts):
+        """This step through `graphs` -> (loss, l_t, l_g, grad_norm), or None to run it eagerly."""
+        pad_hw = parts.get("pad_hw")
+        pad = None if pad_hw is None else tuple(torch.as_tensor(pad_hw).reshape(-1).tolist())
+        inputs = dict(y=y, sigma=sigma, side=sg, x_star=x_star, g_star=g_star, organ=organ,
+                      mask=parts["mask"], maps=parts["maps"])
+        if "maps_g" in parts:
+            inputs.update(mask_g=parts["mask_g"], maps_g=parts["maps_g"])
+        if any(v is None or not torch.is_tensor(v) for v in inputs.values()):
+            return None
+        key = (tuple(y.shape), tuple(sg.shape), pad, "maps_g" in inputs)
+
+        def fn(t):
+            E, T = embed_for_net(net, Mask(t["mask"]) @ FFT2D() @ Sense(t["maps"]),
+                                 t["x_star"], pad_hw)
+            E_g = None
+            if "maps_g" in t:
+                E_g, _ = embed_for_net(net, Mask(t["mask_g"]) @ FFT2D() @ Sense(t["maps_g"]),
+                                       t["x_star"], pad_hw)
+            x_hat, g_hat = _run(net, t["y"], E, T, t["sigma"], t["side"], E_g, guide_only)
+            l_g = loss_fn(*apply_loss_mask(t["g_star"], g_hat, t["organ"], use_organ_mask),
+                          t["sigma"])
+            if guide_only:
+                l_t, loss = torch.zeros_like(l_g), l_g
+            else:
+                l_t = loss_fn(*apply_loss_mask(t["x_star"], x_hat, t["organ"], use_organ_mask),
+                              t["sigma"])
+                loss = l_t + float(guide_loss_weight) * l_g
+            return {"loss": loss, "l_t": l_t, "l_g": l_g}
+
+        out = graphs(key, inputs, fn)
+        return None if out is None else (out["loss"], out["l_t"], out["l_g"], out["grad_norm"])
+
     train_iter = iter(train_loader)
     for epoch in range(start_epoch, num_epochs):
         net.train()
@@ -237,23 +287,32 @@ def train_joint_recon(
             except StopIteration:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
+            parts = {} if graphs is not None else None
             y, E, T, sigma, sg, x_star, g_star, _, _, organ, E_g = _measure(
                 batch, net, device, kspace_type=kspace_type, noise_std=noise_std,
-                guide_offset="random", **meas)
-            x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g, guide_only)
-            l_g = loss_fn(*apply_loss_mask(g_star, g_hat, organ, use_organ_mask), sigma)
-            if guide_only:
-                l_t, loss = torch.zeros_like(l_g), l_g
+                guide_offset="random", parts=parts, **meas)
+            res = None if graphs is None else graphed_step(y, sigma, sg, x_star, g_star, organ,
+                                                           parts)
+            # with live graphs the gradients are the graphs' own persistent buffers: zeroed,
+            # never set to None (the graphs zero them themselves at each replay)
+            keep_grads = graphs is not None and not graphs.failed
+            if res is not None:
+                loss, l_t, l_g, gn = res
             else:
-                l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
-                loss = l_t + float(guide_loss_weight) * l_g
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(
-                net.parameters(), clip_grad if clip_grad is not None else float("inf"))
+                x_hat, g_hat = _run(net, y, E, T, sigma, sg, E_g, guide_only)
+                l_g = loss_fn(*apply_loss_mask(g_star, g_hat, organ, use_organ_mask), sigma)
+                if guide_only:
+                    l_t, loss = torch.zeros_like(l_g), l_g
+                else:
+                    l_t = loss_fn(*apply_loss_mask(x_star, x_hat, organ, use_organ_mask), sigma)
+                    loss = l_t + float(guide_loss_weight) * l_g
+                opt.zero_grad(set_to_none=not keep_grads)
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(
+                    net.parameters(), clip_grad if clip_grad is not None else float("inf"))
             if not (torch.isfinite(loss) and torch.isfinite(gn)):
                 n_skip += 1                     # a non-finite step never reaches the weights
-                opt.zero_grad(set_to_none=True)
+                opt.zero_grad(set_to_none=not keep_grads)
                 continue
             opt.step()
             if hasattr(net, "project"):

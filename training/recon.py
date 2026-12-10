@@ -27,6 +27,7 @@ from training.common import (
 # operation; `resync_schedule` re-applies an already-earned reduction on resume.
 from training.common import backtrack as do_backtrack, resync_schedule
 from training.step_profile import StepProfiler
+from training.cuda_graphs import StepGraphs, enabled as cuda_graphs_enabled
 from visualization.filters import get_filter_grids
 from models.level_trace import (LEVEL_LOSS_OUTERS, _pd_chains, _transfer_kws,
                                 collect_level_outputs, supervised_level_images)
@@ -344,6 +345,32 @@ def _forward(net, y, E, sigma, guide):
     return net(y, E=E, sigma=sigma, guide=guide)
 
 
+def _graphed_step(graphs, net, loss_fn, y, mask, smaps, image, organ_mask, sigma_n, guide,
+                  pad_hw, use_organ_mask):
+    """One plain recon step through `graphs` (training/cuda_graphs.py) -> (loss, recon,
+    grad_norm), or None to run it eagerly (a guide that is not one tensor; a failed capture)."""
+    if guide is not None and not torch.is_tensor(guide):
+        return None
+    inputs = dict(y=y, mask=mask, smaps=smaps, image=image, organ=organ_mask, sigma=sigma_n)
+    if guide is not None:
+        inputs["guide"] = guide
+    if any(v is None or not torch.is_tensor(v) for v in inputs.values()):
+        return None
+    pad = None if pad_hw is None else tuple(torch.as_tensor(pad_hw).reshape(-1).tolist())
+    key = (tuple(y.shape), None if guide is None else tuple(guide.shape), pad)
+
+    def fn(t):
+        E, T = _embed(net, Mask(t["mask"]) @ FFT2D() @ Sense(t["smaps"]), t["image"], pad_hw)
+        recon_e, _ = _forward(net, t["y"], E, t["sigma"], t.get("guide"))
+        recon = T.forward(recon_e)
+        loss = loss_fn(*apply_loss_mask(t["image"], recon, t["organ"], use_organ_mask),
+                       t["sigma"])
+        return {"loss": loss, "recon": recon}
+
+    out = graphs(key, inputs, fn)
+    return None if out is None else (out["loss"], out["recon"], out["grad_norm"])
+
+
 def train_recon(
     net,
     opt,
@@ -492,10 +519,21 @@ def train_recon(
     # The validation bar. NOT threaded from train.py: it is read back from
     # net_bestval.ckpt below on a resume, which is the file it describes.
     best_val_loss=float("inf"),
+    # CUDA graphs (training/cuda_graphs.py): forward + loss + backward + clip replayed from one
+    # graph per input shape. The plain image-domain loss only (no kspace_loss, per-level
+    # supervision or whitening). Same steps to fp roundoff; IMMAP_CUDA_GRAPHS=1|0 overrides.
+    cuda_graphs=False,
     wandb=None,
 ):
     net.to(device)
     net.train()
+    graphs = None
+    if cuda_graphs_enabled(cuda_graphs, device):
+        if kspace_loss is not None or level_loss_weight or whiten_kspace:
+            raise ValueError("training.cuda_graphs covers the plain image-domain loss only: "
+                             "turn it off with kspace_loss, level_loss_weight or whiten_kspace")
+        graphs = StepGraphs(net, clip_grad)
+        print("CUDA graphs: ON (one graph per input shape)")
 
     loss_fn = LOSS_REGISTRY[loss_type]
     if kspace_loss is not None:
@@ -662,44 +700,56 @@ def train_recon(
                            guide_mask_dist, guide_offset="random")
             prof.mark("measure")
 
-            opt.zero_grad(set_to_none=True)
-
-            if level_weights:
-                with collect_level_outputs(net, level_loss_outers) as lv:
-                    recon_e, (x0, _) = _forward(net, y, E, sigma_n, guide)
+            res = None
+            if graphs is not None:
+                res = _graphed_step(graphs, net, loss_fn, y, in_mask, smaps, image, organ_mask,
+                                    sigma_n, guide, pad_hw, use_organ_mask)
+            # With live graphs the gradients are the graphs' own persistent buffers: zeroed, never
+            # set to None (each replay zeroes them itself before its backward).
+            keep_grads = graphs is not None and not graphs.failed
+            if res is not None:
+                loss, recon, grad_norm = res
+                prof.mark("forward")                # forward + backward in one replay
+                prof.mark("backward")
             else:
-                recon_e, _ = _forward(net, y, E, sigma_n, guide)
-            recon = T.forward(recon_e)
-            prof.mark("forward")
+                opt.zero_grad(set_to_none=not keep_grads)
 
-            zinv = extra.get("Zinv") if whiten_kspace else None
-            if zinv is not None:
-                recon = zinv * recon
+                if level_weights:
+                    with collect_level_outputs(net, level_loss_outers) as lv:
+                        recon_e, (x0, _) = _forward(net, y, E, sigma_n, guide)
+                else:
+                    recon_e, _ = _forward(net, y, E, sigma_n, guide)
+                recon = T.forward(recon_e)
+                prof.mark("forward")
 
-            if kspace_loss is not None:
-                if not torch.is_complex(recon):
-                    raise ValueError(f"kspace_loss needs a complex reconstruction; "
-                                     f"{type(net).__name__} returned a real (magnitude) image "
-                                     f"(TGVN: output='complex')")
-                loss = kspace_nl1nl2(FFT2D()(Sense(smaps)(recon)), k_loss, m_loss)
-            else:
-                image_l, recon_l = apply_loss_mask(
-                    image, recon, organ_mask, use_organ_mask,
-                )
-                loss = loss_fn(image_l, recon_l, sigma_n)
-            if level_weights:
-                loss = loss + _level_loss(net, lv.levels, recon_e, x0, image, organ_mask,
-                                          T, zinv, use_organ_mask, level_weights,
-                                          loss_fn, sigma_n)
-            loss.backward()
-            prof.mark("backward")
+                zinv = extra.get("Zinv") if whiten_kspace else None
+                if zinv is not None:
+                    recon = zinv * recon
 
-            # The gradient norm BEFORE clipping. With no clip configured the
-            # norm is still needed for the check below; an infinite max_norm
-            # computes it and scales the gradients by exactly 1.
-            grad_norm = nn.utils.clip_grad_norm_(
-                net.parameters(),
-                clip_grad if clip_grad is not None else float("inf"))
+                if kspace_loss is not None:
+                    if not torch.is_complex(recon):
+                        raise ValueError(f"kspace_loss needs a complex reconstruction; "
+                                         f"{type(net).__name__} returned a real (magnitude) image "
+                                         f"(TGVN: output='complex')")
+                    loss = kspace_nl1nl2(FFT2D()(Sense(smaps)(recon)), k_loss, m_loss)
+                else:
+                    image_l, recon_l = apply_loss_mask(
+                        image, recon, organ_mask, use_organ_mask,
+                    )
+                    loss = loss_fn(image_l, recon_l, sigma_n)
+                if level_weights:
+                    loss = loss + _level_loss(net, lv.levels, recon_e, x0, image, organ_mask,
+                                              T, zinv, use_organ_mask, level_weights,
+                                              loss_fn, sigma_n)
+                loss.backward()
+                prof.mark("backward")
+
+                # The gradient norm BEFORE clipping. With no clip configured the
+                # norm is still needed for the check below; an infinite max_norm
+                # computes it and scales the gradients by exactly 1.
+                grad_norm = nn.utils.clip_grad_norm_(
+                    net.parameters(),
+                    clip_grad if clip_grad is not None else float("inf"))
 
             # Apply the step only if both are finite (see MAX_SKIPPED_FRACTION).
             # This is the step's one device sync: the host waits here for the
@@ -709,7 +759,7 @@ def train_recon(
             if step_ok:
                 opt.step()
             else:
-                opt.zero_grad(set_to_none=True)    # nothing of this step survives
+                opt.zero_grad(set_to_none=not keep_grads)   # nothing of this step survives
                 n_skipped += 1
             prof.mark("opt")
 
@@ -731,7 +781,8 @@ def train_recon(
             if step_ok:
                 running_loss += loss.detach()      # on-device; no sync
                 n_batches += 1
-                last_ok = (image, recon.detach(), organ_mask)
+                # a graph's output is overwritten by its next replay: keep a copy
+                last_ok = (image, recon.detach() if res is None else recon.clone(), organ_mask)
 
             pbar.update(1)
             if step_ok and n_batches % POSTFIX_EVERY == 0:

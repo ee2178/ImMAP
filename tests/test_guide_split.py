@@ -589,5 +589,76 @@ def test_guided_learned_maps_form_the_guide_image():
     assert net.sens_net.unet.unet.down_sample_layers[0].layers[0].weight.grad.abs().sum() > 0
 
 
+def test_l2_residuals():
+    """residual="l2": the residual duals a linear shrink whose fixed point is mu r (the gradient of
+    (mu/2)||r||^2); the planar path the same map; mu kept >= 0; the default still the clip."""
+    from models.guide_split import QuadraticDual
+    from models.prox import FenchelProx
+    q = QuadraticDual(3, mu0=0.5)
+    r = crandn(2, 3, 4, 5)
+    z = torch.zeros_like(r)
+    for _ in range(200):
+        z = q(z + r)[0]
+    assert torch.allclose(z, 0.5 * r, atol=1e-5)
+    zp = torch.cat([z.real, z.imag], 1)                       # planar [re; im]
+    out = q(zp + torch.cat([r.real, r.imag], 1))[0]
+    assert torch.allclose(out, torch.cat([z.real, z.imag], 1), atol=1e-5)
+    assert isinstance(GuideSplitNet(K=2, **SMALL).layers[0].prox_t, FenchelProx)
+    for kws in (dict(SMALL, Ms=4, k_Mh=None, gate_dK=2, residual="l2"),
+                dict(SMALL, k_Mh=None, gate_dK=2, residual="l2")):      # Ms = M, K = I at init
+        (o0, g0), (o1, g1) = (_run(kws, p) for p in (False, True))
+        for a, b in zip(o0, o1):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
+        assert "layers.0.prox_t.mu.weight" in g0 and float(g0["layers.0.prox_t.mu.weight"].abs().sum()) > 0
+        assert float(g0["layers.0.prox_g.mu.weight"].abs().sum()) > 0
+    net = GuideSplitNet(K=2, **dict(SMALL, residual="l2"))
+    with torch.no_grad():
+        net.layers[0].prox_t.mu.weight.fill_(-1.0)
+    net.project()
+    assert float(net.layers[0].prox_t.mu.weight.min()) == 0.0
+
+
+def test_code_l1():
+    """code_l1: LPDSNet's dual clip on A_t x (and A_g g, joint), the x-step reading
+    B_t(z_t + z_x). At a zero threshold z_x stays 0 and the net is the code_l1=False net exactly;
+    at the default it changes the output and its threshold learns. Planar = complex."""
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y = E.forward(x_gt)
+    base = dict(SMALL, Ms=8, k_Mh=None, gate_dK=2, residual="l2")
+    torch.manual_seed(3)
+    off = GuideSplitNet(K=3, **base)
+    torch.manual_seed(3)
+    on = GuideSplitNet(K=3, code_l1=True, **base)
+    missing = on.load_state_dict(off.state_dict(), strict=False)
+    assert all(".prox_x." in k for k in missing.missing_keys) and not missing.unexpected_keys
+    with torch.no_grad():
+        for L in on.layers:
+            for p_ in L.prox_x.parameters():
+                p_.zero_()
+    x0, s0 = off(y, guide=w, E=E)
+    x1, s1 = on(y, guide=w, E=E)
+    assert len(s0) == 6 and len(s1) == 7 and float(s1[6].abs().max()) == 0.0
+    assert torch.allclose(x0, x1, atol=1e-6)
+    torch.manual_seed(3)
+    on = GuideSplitNet(K=3, code_l1=True, **base)
+    x2, s2 = on(y, guide=w, E=E)
+    assert float(s2[6].abs().max()) > 0 and not torch.allclose(x0, x2, atol=1e-4)
+    (x2 - x_gt).abs().pow(2).mean().backward()
+    assert sum(float(p_.grad.abs().sum()) for p_ in on.layers[1].prox_x.parameters()) > 0
+    # joint: both images get their dual; planar + compiled glue = complex
+    E_g = operator(seed=1)
+    jn = GuideSplitNet(K=3, Ms=6, joint=True, code_l1=True, **SMALL)
+    xh, extra = jn(E.forward(x_gt), E=E, y_g=E_g.forward(w), E_g=E_g)
+    assert len(extra["state"]) == 8
+    ((xh - x_gt).abs().pow(2).mean() + (extra["guide_recon"] - w).abs().pow(2).mean()).backward()
+    assert sum(float(p_.grad.abs().sum()) for p_ in jn.layers[1].prox_gx.parameters()) > 0
+    for kws, joint in ((dict(base, code_l1=True), False),
+                       (dict(SMALL, Ms=6, residual="l2", code_l1=True), True)):
+        (o0, g0), (o1, g1) = (_run(kws, p, joint) for p in (False, True))
+        for a, b in zip(o0, o1):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
+
+
 if __name__ == "__main__":
     main()

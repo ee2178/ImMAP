@@ -467,11 +467,16 @@ GUIDE_SPLIT_PARAMS = dict(K=30, M=169, Ms=169, P=7, s=2, lam_t0=1e-3, lam_g0=1e-
                           # net (LGGS's adjacency schedule): 1.48x -> 1.22x LGGS per step (ms32)
                           gate_dK=5)
 GUIDE_SPLIT_CAL = dict(sigma=2.0, eps=0.01)
+# CUDA GRAPHS (2026-12-09, training/cuda_graphs.py): GuideSplit is launch-bound (~22k kernels a
+# step, the GPU idle half the step), so the step's forward + loss + backward + clip is replayed
+# from one graph per input shape. g4 joint cell, network step: L40S 0.75 -> 0.43 s, A100 0.81 ->
+# 0.43 s, same losses and gradients to eager's own roundoff. Every guide_split* cell inherits it.
+GUIDE_SPLIT_SPEED_TRAINING = dict(LGGS_SPEED_TRAINING, cuda_graphs=True)
 MODELS["guide_split"] = dict(task="recon", guided=True, grid_base="mggrouplpds", pad_multiple=2,
                              model=dict(type="GuideSplit", params=GUIDE_SPLIT_PARAMS),
                              # LGGS's speed settings (2026-12-03: the planar state and the
-                             # compiled glue, models/guide_split.py PLANAR STATE)
-                             speed=dict(training=LGGS_SPEED_TRAINING))
+                             # compiled glue, models/guide_split.py PLANAR STATE), + CUDA graphs
+                             speed=dict(training=GUIDE_SPLIT_SPEED_TRAINING))
 MODELS["guide_split_cal"] = dict(MODELS["guide_split"], acs_cal=GUIDE_SPLIT_CAL)
 # LOW-RANK LATENT (2026-12-03): the latent at Ms channels -- LGGS's own trick (its attention and
 # pooling run in an Mh = 64 projection; NCSR-LPDS's value bottleneck is Mv = 32). K expands Ms -> M
@@ -742,6 +747,50 @@ MODELS["guide_split_joint_sym_glogit_gacs_sme"] = dict(
 MODELS["guide_split_ms32_dualcdl_sme"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
     type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
                                    sens_net=SME_KWS)))
+# L2 RESIDUALS (2026-12-08): guide_split_ms32_dualcdl with (mu/2) ||A x - K s||^2 in place of the
+# two L1 residual terms (residual="l2": the duals a learned per-channel linear shrink, not a clip;
+# mu_t0 0.1, mu_g0 1, affine in sigma as the clip's lam). The s-step then fuses the two contrasts'
+# projected codes by a weighted average and LGGS's guided group threshold acts on that: MC-VarNet's
+# squared coupling with the guided prior on the common latent only. _ms169: the latent at full code
+# width (Ms = M = 169, K = I at init, the NCSR end) -- with L2 residuals nothing target-specific
+# can escape through a sparse residual, so the 32-channel bottleneck forces a low-rank target; at
+# 169 the guided threshold reaches all of the target's codes (it then contains LGGS's prior as a
+# half-quadratic splitting). Base: gate_dK 5, the DualCDL prior settings.
+#     MODELS="guide_split_ms32_dualcdl_l2 guide_split_ms169_dualcdl_l2" SUPPORT_MASK=1 \
+#         sbatch --array=0-1 --export=ALL bigpurple/guided_recon_knee.sbatch
+MODELS["guide_split_ms32_dualcdl_l2"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
+                                   residual="l2", mu_t0=0.1, mu_g0=1.0)))
+MODELS["guide_split_ms169_dualcdl_l2"] = dict(MODELS["guide_split_ms32_dualcdl_l2"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl_l2"]["model"]["params"],
+                                   Ms=169)))
+# THE FUSED PRIOR (2026-12-10, the user): guide_split_ms169_dualcdl_l2 plus LPDSNet's analysis
+# sparsity on the target's own codes, lam_x ||A_t x||_1 through the same A_t as the coupling
+# (code_l1; lam_x0 1e-3, LPDSNet's lam0) -- the codes sparse in their own right, pulled
+# quadratically toward the common part K_t s, LGGS's guided group threshold on that common part:
+# LPDSNet + MC-VarNet's coupling + LGGS. Ms 169 from here on (the l2 pair: Ms 169 +0.2 dB over 32
+# at every checkpoint to 85k, 1.4x the step). _joint_..._l2x: the g4 joint cell
+# (guide_split_joint_sym_glogit_gacs, ESPIRiT, its guide ACS) on the same prior, A_g g sparse
+# too, gate_dK 5 (the joint cells' a third faster step; no loss measured at g1).
+#     MODELS="guide_split_ms169_dualcdl_l2x" GUIDE_ACCELS=1 SUPPORT_MASK=1 sbatch --array=0 ...
+#     MODELS="guide_split_joint_sym_glogit_gacs_l2x" GUIDE_ACCELS=4 SUPPORT_MASK=1 sbatch ...
+FUSED_PRIOR = dict(Ms=169, residual="l2", mu_t0=0.1, mu_g0=1.0, code_l1=True, lam_x0=1e-3)
+MODELS["guide_split_ms169_dualcdl_l2x"] = dict(MODELS["guide_split_ms169_dualcdl_l2"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms169_dualcdl_l2"]["model"]["params"],
+                                   **FUSED_PRIOR)))
+# THE L1-L1 PRIOR (2026-12-10): the fused prior with L1 couplings -- lam_x ||A_t x||_1 +
+# lam_t ||A_t x - K_t s||_1 + lam_g ||A_g w - K_g s||_1 + R(s): compressed sensing with prior
+# information's l1-l1 (Mota, Deligiannis & Rodrigues, IEEE TIT 2017), the prior K_t s learned. The
+# l1 GuideSplit plus code_l1; the same cost as _l2x (a clip where it has a linear shrink).
+L1L1_PRIOR = dict(FUSED_PRIOR, residual="l1")
+MODELS["guide_split_ms169_dualcdl_l1x"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
+    type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
+                                   **L1L1_PRIOR)))
+MODELS["guide_split_joint_sym_glogit_gacs_l2x"] = dict(
+    MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
+        type="GuideSplit", params=dict(
+            MODELS["guide_split_joint_sym_glogit_gacs"]["model"]["params"], gate_dK=5,
+            **FUSED_PRIOR)))
 for _kind in ("conv3", "conv3x2", "unet"):
     MODELS[f"lggs_gkey_{_kind}"] = dict(
         MODELS["lggs_guide_w_qkrandn"], model=dict(MODELS["lggs_guide_w_qkrandn"]["model"],

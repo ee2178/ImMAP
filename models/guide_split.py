@@ -7,6 +7,11 @@ notes/guide_split_objective.md).
                    + lam_t ||A_t x - K_t s||_1      the target's codes off the shared latent
                    + lam_g ||A_g g - K_g s||_1      the guide's codes off it: guide-only (fat)
                    + R(s)                           a GUIDED GROUP THRESHOLD on the latent
+                  (+ lam_x ||A_t x||_1              code_l1: LPDSNet's prior on x's own codes)
+
+residual="l2" (2026-12-08) squares the two residual terms, mu_c/2 ||A_c c - K_c s||^2, which with
+code_l1 (2026-12-10) gives the fusion of the three priors: LPDSNet's analysis sparsity on x,
+MC-VarNet's squared coupling to a common part, LGGS's guided group threshold on that common part.
 
 The guide is SPLIT implicitly: A_g g = K_g s + r_g, the residual r_g sparse; only K_g s is shared
 with the target. NCSR-LPDS is the r_g = 0 case (s = A_g w); MC-VarNet's common / unique split of
@@ -67,6 +72,10 @@ One sweep (Chambolle-Pock on L u = (A_t x - K_t s, A_g g - K_g s, s)):
     z_t+ = clip(z_t + A_t x_bar - K_t s_bar)
     z_g+ = clip(z_g + A_g g_bar - K_g s_bar)                  guided: g = w fixed
     z_s+ = GGT*(z_s + s_bar ; v)                              the guided group threshold's dual
+    z_x+ = clip(z_x + A_t x_bar)                              code_l1 only (and z_gx, joint)
+
+with residual="l2" the two residual duals are a linear shrink mu/(1+mu) (.) in place of the clip,
+and with code_l1 the x-step reads B_t(z_t + z_x).
 
 Cold start from the NCSR end: s = Wh_g A_g g (= A_g g at init), each dual the prox of its argument.
 
@@ -137,6 +146,33 @@ class Gate1x1(nn.Module):
         sim = (k.conj() * q).sum(2).abs() - 0.5 * k.abs().pow(2).sum(2)
         sim = sim / math.sqrt(self.Mh)
         return torch.sigmoid(self.rho.view(1, -1, 1, 1) * sim + self.bias.view(1, -1, 1, 1))
+
+
+class QuadraticDual(nn.Module):
+    """The dual step for an L2 RESIDUAL, (mu/2) ||r||^2 in place of lam ||r||_1 (`residual="l2"`,
+    2026-12-08): the prox of its conjugate (1/(2 mu)) ||z||^2 at dual step 1,
+
+        z <- mu / (1 + mu) (z + A x - K s)          fixed point z = mu r, the residual's gradient
+
+    a per-channel linear shrink in place of the clip. mu >= 0 per channel and layer, a Polynomial in
+    sigma like the clip's threshold. Complex and planar codes (planar: [re; im], channel m pairs
+    with m + M)."""
+
+    def __init__(self, channels, mu0=1.0, degrees=0):
+        super().__init__()
+        self.channels = int(channels)
+        self.mu = Polynomial(channels, degrees=degrees, tau0=mu0)
+
+    def forward(self, z, sigma=None, cache=None):
+        mu = self.mu(sigma, ref=z).clamp_min(0.0)
+        c = mu / (1.0 + mu)
+        if not z.is_complex() and z.shape[1] == 2 * self.channels:
+            c = torch.cat([c, c], dim=1)
+        return z * c, cache
+
+    @torch.no_grad()
+    def project_(self):
+        self.mu.project_(lo=0.0)
 
 
 def _heads(a, z):
@@ -244,8 +280,21 @@ class GuideSplitLayer(nn.Module):
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
-                 direct=False, sym_keys=False):
+                 direct=False, sym_keys=False, residual="l1", mu_t0=0.1, mu_g0=1.0,
+                 code_l1=False, lam_x0=1e-3):
         super().__init__()
+        # code_l1 (2026-12-10): LPDSNet's analysis sparsity on each primal image's OWN codes,
+        # lam_x ||A_t x||_1 (and lam_x ||A_g g||_1, joint), through the same A_t the coupling
+        # term uses -- the codes themselves sparse, then pulled toward K_t s. One more M-channel
+        # dual z_x per image, clipped; the x-step reads B_t(z_t + z_x), so no extra conv. At
+        # mu_t -> 0 the target's half is LPDSNet's layer exactly. State: (..., z_s, z_x[, z_gx]).
+        self.code_l1 = bool(code_l1)
+        # residual (2026-12-08): "l1" the two residual terms lam ||A x - K s||_1 (their duals
+        # clipped); "l2" (mu/2) ||A x - K s||^2 (their duals a linear shrink, QuadraticDual), mu
+        # starting at mu_t0 / mu_g0 -- the guide's ten times the target's, as lam_g0 / lam_t0
+        if residual not in ("l1", "l2"):
+            raise ValueError(f"residual must be 'l1' or 'l2', got {residual!r}")
+        self.residual = residual
         # sym_keys (2026-12-05; joint recon): R(s) keyed on BOTH images -- two guide branches,
         # Wh_t A_t x_bar and Wh_g A_g g_bar, under the one joint softmax -- and the cold start a
         # learned per-channel combination of Wh_t A_t x0 and Wh_g A_g g0 (GuideSplitNet.s0_mix,
@@ -289,8 +338,18 @@ class GuideSplitLayer(nn.Module):
         self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
         self.cal_beta = nn.Parameter(torch.ones(()))   # h_eff = 1 + beta (h - 1), with acs_cal
         # dual proxes: clipping for the two residuals, the guided group threshold for R(s)
-        self.prox_t = build_prox(M, dual=True, tau0=lam_t0, degrees=pdeg)
-        self.prox_g = build_prox(M, dual=True, tau0=lam_g0, degrees=pdeg)
+        if self.residual == "l2":
+            self.prox_t = QuadraticDual(M, mu0=mu_t0, degrees=pdeg)
+            self.prox_g = QuadraticDual(M, mu0=mu_g0, degrees=pdeg)
+        else:
+            self.prox_t = build_prox(M, dual=True, tau0=lam_t0, degrees=pdeg)
+            self.prox_g = build_prox(M, dual=True, tau0=lam_g0, degrees=pdeg)
+        if self.code_l1:
+            self.prox_x = build_prox(M, dual=True, tau0=lam_x0, degrees=pdeg)
+            self.prox_gx = (build_prox(M, dual=True, tau0=lam_x0, degrees=pdeg)
+                            if self.joint else None)
+        else:
+            self.prox_x = self.prox_gx = None
         kws = dict(prox_kws or {})
         Mh, window = min(int(kws.pop("Mh", 64)), Ms), kws.pop("window", 1)
         guide_window = kws.pop("guide_window", 15)
@@ -365,6 +424,9 @@ class GuideSplitLayer(nn.Module):
             if t is not None:
                 t.project_(lo=0.0)
         self.theta.project_(lo=0.0, hi=1.0)
+        if self.residual == "l2":                    # mu >= 0 (the L1 cells' lam stay as they were)
+            self.prox_t.project_()
+            self.prox_g.project_()
         if hasattr(self.prox_s, "project_"):
             self.prox_s.project_()
 
@@ -469,12 +531,23 @@ class GuideSplitLayer(nn.Module):
                                 he)
         z_g = self._dual_update(self.prox_g, torch.zeros_like(Ag), Ag, self.W_g, a_g, s, sigma)
         z_s, cache = self.prox_s(s, keys, sigma, cache)
-        return (x, g, s, z_t, z_g, z_s), cache
+        return (x, g, s, z_t, z_g, z_s) + self._code_duals(None, Ax, Ag, sigma), cache
+
+    def _code_duals(self, zs, Ax, Ag, sigma):
+        """code_l1's duals as a tuple to append to the state: (clip(z_x + A_t x_bar),) and, joint,
+        clip(z_gx + A_g g_bar) after it; () without code_l1. zs: the incoming (z_x[, z_gx]),
+        None at the cold start (z = 0, so the clip of the code itself)."""
+        if not self.code_l1:
+            return ()
+        pairs = [(self.prox_x, Ax)] + ([(self.prox_gx, Ag)] if self.joint else [])
+        return tuple(prox(code if zs is None else zs[i] + code, sigma, None)[0]
+                     for i, (prox, code) in enumerate(pairs))
 
     def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None,
                 Ag=None):
         """`Ag`: A_g g when the net computed it once (GuideSplitNet(tie_A_g=True), guided)."""
-        x, g, s, z_t, z_g, z_s = state
+        x, g, s, z_t, z_g, z_s = state[:6]
+        zc = state[6:]                               # code_l1's (z_x[, z_gx]); () without
         planar = not x.is_complex()                  # the planar state (GuideSplitNet)
         he = self._h(h)
         if Ag is None:                               # guided: g = w, so this is A_g w throughout
@@ -485,11 +558,14 @@ class GuideSplitLayer(nn.Module):
         if planar:
             tau_s = _per_channel(tau_s, s)
         step = compile_glue.compiled(_primal_step) if planar else _primal_step
-        x_new, x_bar = step(x, gram(E_t, x, planar) - y_t, self.B_t(z_t), tau_x, th)
+        # code_l1: B_t(z_t + z_x) -- both duals live on A_t's codes, so one transposed conv
+        zt_all = z_t + zc[0] if self.code_l1 else z_t
+        x_new, x_bar = step(x, gram(E_t, x, planar) - y_t, self.B_t(zt_all), tau_x, th)
         if self.joint:
             if y_g is None:
                 raise ValueError("a joint GuideSplitLayer needs the guide's y~_g (and E_g)")
-            g_new, g_bar = step(g, gram(E_g, g, planar) - y_g, self.B_g(z_g),
+            zg_all = z_g + zc[1] if self.code_l1 else z_g
+            g_new, g_bar = step(g, gram(E_g, g, planar) - y_g, self.B_g(zg_all),
                                 self.tau_g(sigma, ref=g), th)
         else:
             g_new = g
@@ -507,7 +583,8 @@ class GuideSplitLayer(nn.Module):
         z_t = self._dual_update(self.prox_t, z_t, Ax_bar, self.W_t, a_t, s_bar, sigma, he)
         z_g = self._dual_update(self.prox_g, z_g, Ag_bar, self.W_g, a_g, s_bar, sigma)
         z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
-        return (x_new, g_new, s_new, z_t, z_g, z_s), cache
+        zc = self._code_duals(zc, Ax_bar, Ag_bar, sigma)
+        return (x_new, g_new, s_new, z_t, z_g, z_s) + zc, cache
 
 
 def tie_latent_prox_(layers):
@@ -549,7 +626,8 @@ class GuideSplitNet(nn.Module):
                  preproc="kspace", spectral_init=True, acs_cal=None, checkpoint_layers=False,
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
                  zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
-                 guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None):
+                 guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None,
+                 residual="l1", mu_t0=0.1, mu_g0=1.0, code_l1=False, lam_x0=1e-3):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -580,7 +658,8 @@ class GuideSplitNet(nn.Module):
                                 degrees=degrees, prox_degrees=prox_degrees, k_Mh=k_Mh,
                                 k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
                                 zero_mean_analysis=zero_mean_analysis, direct=direct,
-                                sym_keys=sym_keys)
+                                sym_keys=sym_keys, residual=residual, mu_t0=mu_t0,
+                                mu_g0=mu_g0, code_l1=code_l1, lam_x0=lam_x0)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
@@ -839,6 +918,7 @@ class GuideSplitNet(nn.Module):
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
                 f"sym_keys={L.sym_keys}, guide_logit0={self.guide_logit0}, "
+                f"residual={L.residual}, code_l1={L.code_l1}, "
                 f"sens_net={self.sens_net is not None}, guide_net={self.guide_net is not None}, "
                 f"params={n}")
 
