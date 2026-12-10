@@ -786,6 +786,29 @@ L1L1_PRIOR = dict(FUSED_PRIOR, residual="l1")
 MODELS["guide_split_ms169_dualcdl_l1x"] = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
     type="GuideSplit", params=dict(MODELS["guide_split_ms32_dualcdl"]["model"]["params"],
                                    **L1L1_PRIOR)))
+# THE INCREMENTAL LADDER AT Ms 32, g1 (2026-12-10, the user: be scientific -- one change per step
+# before committing to the fused prior). From the finished guide_split_ms32_dualcdl run (l1
+# coupling, per-layer 1x1 maps and A_g, gated, gate_dK 5), each cell adds ONE change to the last:
+#   _tied            LGGS's sharing: the four 1x1 latent maps (tie_K) and the guide dictionary A_g
+#                    (tie_A_g; guided only -- w is fixed) shared by every layer. 2.85M -> ~1.1M
+#   _tied_nogate     the 1x1 gate removed, K_c s = W_c s (the trained g1 gates came out ~flat)
+#   _tied_nogate_l1x + LPDSNet's lam_x ||A_t x||_1 on the target's own codes (code_l1): l1-l1
+#   _tied_nogate_l2x the l1x cell with squared couplings (residual "l2"): l1-l2
+#     MODELS="guide_split_ms32_dualcdl_tied guide_split_ms32_dualcdl_tied_nogate #         guide_split_ms32_dualcdl_tied_nogate_l1x guide_split_ms32_dualcdl_tied_nogate_l2x" #         GUIDE_ACCELS=1 SUPPORT_MASK=1 sbatch --array=0-3 --export=ALL bigpurple/guided_recon_knee.sbatch
+_LADDER = [("tied", dict(tie_K=True, tie_A_g=True)),
+           ("nogate", dict(gate=False)),
+           ("l1x", dict(code_l1=True, lam_x0=1e-3))]
+_prev = "guide_split_ms32_dualcdl"
+for _name, _kw in _LADDER:
+    _cell = _prev + "_" + _name
+    MODELS[_cell] = dict(MODELS[_prev], model=dict(
+        type="GuideSplit", params=dict(MODELS[_prev]["model"]["params"], **_kw)))
+    _prev = _cell
+MODELS["guide_split_ms32_dualcdl_tied_nogate_l2x"] = dict(
+    MODELS["guide_split_ms32_dualcdl_tied_nogate_l1x"], model=dict(
+        type="GuideSplit", params=dict(
+            MODELS["guide_split_ms32_dualcdl_tied_nogate_l1x"]["model"]["params"],
+            residual="l2", mu_t0=0.1, mu_g0=1.0)))
 MODELS["guide_split_joint_sym_glogit_gacs_l2x"] = dict(
     MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
         type="GuideSplit", params=dict(

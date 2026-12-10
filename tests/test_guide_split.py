@@ -660,5 +660,48 @@ def test_code_l1():
             assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
 
 
+def test_tied_maps_and_no_gate():
+    """tie_K: one W_t, W_g, Wh_t, Wh_g (and tie_A_g one A_g) for every layer, trained; gate=False:
+    K s = W s, the same map as a gated net whose gates are pinned at 1 (rho 0, a huge bias), and no
+    gate parameters. Planar = complex for the gateless, tied net; and with code_l1 + l2."""
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y = E.forward(x_gt)
+    base = dict(SMALL, Ms=4, k_Mh=None, gate_dK=2, tie_A_g=True)
+    torch.manual_seed(4)
+    gated = GuideSplitNet(K=3, **base)
+    with torch.no_grad():
+        for gate in (gated.layers[0].gate_t, gated.layers[0].gate_g):
+            gate.rho.zero_()
+            gate.bias.fill_(60.0)                      # sigmoid(60) = 1 in float32
+    torch.manual_seed(4)
+    flat = GuideSplitNet(K=3, gate=False, **base)
+    res = flat.load_state_dict(gated.state_dict(), strict=False)
+    assert not res.missing_keys and all(".gate_" in k for k in res.unexpected_keys)
+    assert not any("gate_" in n for n, _ in flat.named_parameters())
+    x0, _ = gated(y, guide=w, E=E)
+    x1, _ = flat(y, guide=w, E=E)
+    assert torch.allclose(x0, x1, rtol=1e-5, atol=1e-6), (x0 - x1).abs().max()
+
+    tied = GuideSplitNet(K=3, gate=False, tie_K=True, **base)
+    L0 = tied.layers[0]
+    for L in tied.layers[1:]:
+        assert L.W_t is L0.W_t and L.Wh_g is L0.Wh_g and L.A_g is L0.A_g
+        assert L.A_t is not L0.A_t                     # the target dictionary stays per layer
+    n_tied = sum(p.numel() for p in tied.parameters())
+    n_free = sum(p.numel() for p in GuideSplitNet(K=3, gate=False, **base).parameters())
+    per_map = 2 * 8 * 4                                # complex M x Ms, M 8, Ms 4
+    assert n_free - n_tied == 2 * 4 * per_map         # 4 maps saved on each of the 2 later layers
+    xh, _ = tied(y, guide=w, E=E)
+    (xh - x_gt).abs().pow(2).mean().backward()
+    g_one = L0.W_t.conv_real.weight.grad.clone()
+    assert float(g_one.abs().sum()) > 0
+    for kws in (dict(base, gate=False, tie_K=True),
+                dict(base, gate=False, tie_K=True, residual="l2", code_l1=True)):
+        (o0, g0), (o1, g1) = (_run(kws, p) for p in (False, True))
+        for a, b in zip(o0, o1):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
+
+
 if __name__ == "__main__":
     main()

@@ -213,6 +213,11 @@ def _glue_heads(a, z):
             * a.reshape(B, 1, nh, 1, H, W)).reshape(z.shape)
 
 
+def _glue_dual_pre_nogate(z, Ax, Ws):
+    """z + A x - W s: the residual dual's prox argument without a gate (GuideSplitLayer(gate=False))."""
+    return z + Ax - Ws
+
+
 def _glue_dual_pre(z, Ax, Ws, a):
     """z + A x - a (.) W s: the residual dual's prox argument."""
     return z + Ax - _glue_heads(a, Ws)
@@ -281,8 +286,11 @@ class GuideSplitLayer(nn.Module):
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
                  direct=False, sym_keys=False, residual="l1", mu_t0=0.1, mu_g0=1.0,
-                 code_l1=False, lam_x0=1e-3):
+                 code_l1=False, lam_x0=1e-3, gate=True):
         super().__init__()
+        # gate (2026-12-10): False drops the 1x1 attention, K_c s = W_c (h_c (.) s) -- the gates
+        # of the trained g1 nets came out nearly flat. No Gate1x1 parameters then.
+        self.use_gate = bool(gate)
         # code_l1 (2026-12-10): LPDSNet's analysis sparsity on each primal image's OWN codes,
         # lam_x ||A_t x||_1 (and lam_x ||A_g g||_1, joint), through the same A_t the coupling
         # term uses -- the codes themselves sparse, then pulled toward K_t s. One more M-channel
@@ -334,8 +342,11 @@ class GuideSplitLayer(nn.Module):
             self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
             self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True)
                                     for _ in range(2))
-        self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
-        self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
+        if self.use_gate:
+            self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
+            self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
+        else:
+            self.gate_t = self.gate_g = None
         self.cal_beta = nn.Parameter(torch.ones(()))   # h_eff = 1 + beta (h - 1), with acs_cal
         # dual proxes: clipping for the two residuals, the guided group threshold for R(s)
         if self.residual == "l2":
@@ -389,7 +400,7 @@ class GuideSplitLayer(nn.Module):
             if Wh is not None:
                 set_weight(Wh, Q.T.conj()[:, :, None, None])
         for gate in (self.gate_t, self.gate_g):
-            if gate.direct:
+            if gate is not None and gate.direct:
                 set_weight(gate.Wq, Q.T.conj()[:, :, None, None])
         return weight
 
@@ -448,9 +459,13 @@ class GuideSplitLayer(nn.Module):
 
     def K(self, W, a, s, h=None):
         Ws = _w(W, self._hs(h, s))
+        if a is None:                                # gate=False
+            return Ws
         return _heads(a, Ws) if Ws.is_complex() else compile_glue.compiled(_glue_heads)(a, Ws)
 
     def Kh(self, Wh, a, z, h=None):
+        if a is None:                                # gate=False
+            return self._hs(h, _w(Wh, z), conj=True)
         if a.shape[1] == 1 and self.COMMUTE_GATE:
             # one gate head: a is a per-pixel scalar over all of z's channels and Wh is 1x1
             # (linear per pixel), so Wh(a z) = a Wh(z) -- the product on Ms channels, not M
@@ -470,7 +485,9 @@ class GuideSplitLayer(nn.Module):
                                                  gate.nheads)
 
     def _gates(self, x, Ag, s, cache):
-        """(a_t, a_g) for this sweep: built from the incoming x, A_g g and s; with gate_dK only on
+        if not self.use_gate:
+            return None, None
+        """(a_t, a_g) for this sweep ((None, None) with gate=False): built from the incoming x, A_g g and s; with gate_dK only on
         every gate_dK-th layer (counted from the cold start), the cached pair otherwise. The
         counter and the gates live in the latent prox's cache, which checkpointing copies."""
         if self.gate_dK is not None and cache is not None:
@@ -487,6 +504,8 @@ class GuideSplitLayer(nn.Module):
         """z + A x - K s, the residual dual's prox argument."""
         if z.is_complex():
             return z + Ax - self.K(W, a, s, h)
+        if a is None:
+            return compile_glue.compiled(_glue_dual_pre_nogate)(z, Ax, _w(W, self._hs(h, s)))
         return compile_glue.compiled(_glue_dual_pre)(z, Ax, _w(W, self._hs(h, s)), a)
 
     def _dual_update(self, prox, z, Ax, W, a, s, sigma, h=None):
@@ -496,7 +515,7 @@ class GuideSplitLayer(nn.Module):
         a (.) grad is formed -- and the argument is one 3-way sum whose single gradient serves z,
         A x and W s alike. Otherwise `_dual_arg`, as before. The prox is the same either way."""
         if (self.FUSED_DUAL and not z.is_complex() and compile_glue.enabled()
-                and a.shape[1] == 1):
+                and a is not None and a.shape[1] == 1):
             Wn = _w(W, self._hs(h, compile_glue.compiled(_glue_neg_scale)(a, s)))
             arg = compile_glue.compiled(_glue_add3)(z, Ax, Wn)
         else:
@@ -523,8 +542,11 @@ class GuideSplitLayer(nn.Module):
             else:
                 at, ag = (_per_channel(m.view(1, -1, 1, 1), s) for m in mix)
                 s = at * st + ag * s
-        a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
-        if self.gate_dK is not None and cache is not None:
+        if self.use_gate:
+            a_t, a_g = self._gate(self.gate_t, Ax, s), self._gate(self.gate_g, Ag, s)
+        else:
+            a_t = a_g = None
+        if self.use_gate and self.gate_dK is not None and cache is not None:
             cache["gate"], cache["gate_n"] = (a_t, a_g), 1
         he = self._h(h)
         z_t = self._dual_update(self.prox_t, torch.zeros_like(Ax), Ax, self.W_t, a_t, s, sigma,
@@ -627,7 +649,8 @@ class GuideSplitNet(nn.Module):
                  gate_dK=None, anchor=0.0, complex_proj=False, adj_blend=True,
                  zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
                  guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None,
-                 residual="l1", mu_t0=0.1, mu_g0=1.0, code_l1=False, lam_x0=1e-3):
+                 residual="l1", mu_t0=0.1, mu_g0=1.0, code_l1=False, lam_x0=1e-3,
+                 gate=True, tie_K=False):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -659,7 +682,7 @@ class GuideSplitNet(nn.Module):
                                 k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
                                 zero_mean_analysis=zero_mean_analysis, direct=direct,
                                 sym_keys=sym_keys, residual=residual, mu_t0=mu_t0,
-                                mu_g0=mu_g0, code_l1=code_l1, lam_x0=lam_x0)
+                                mu_g0=mu_g0, code_l1=code_l1, lam_x0=lam_x0, gate=gate)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
@@ -677,6 +700,15 @@ class GuideSplitNet(nn.Module):
         if self.tie_A_g:
             for layer in self.layers[1:]:
                 layer.A_g = self.layers[0].A_g
+        # tie_K (2026-12-10, the user: LGGS's settings): the four 1x1 latent maps W_t, W_g, Wh_t,
+        # Wh_g shared by every layer, as LGGS shares its W's -- one frame between the latent and
+        # the codes for the whole net; each layer keeps its steps, thresholds and mu / lam. At
+        # M = 169 untied they were 4 x 169 x Ms complex per layer, 80% of an Ms 169 net.
+        self.tie_K = bool(tie_K)
+        if self.tie_K:
+            L0 = self.layers[0]
+            for layer in self.layers[1:]:
+                layer.W_t, layer.W_g, layer.Wh_t, layer.Wh_g = L0.W_t, L0.W_g, L0.Wh_t, L0.Wh_g
         # sym_keys: how much the cold-start latent takes from each image, per latent channel --
         # s0 = s0_mix[0] Wh_t A_t x0 + s0_mix[1] Wh_g A_g g0, real and unconstrained (it can also
         # rescale), 1/2 and 1/2 at init. The first layer's cold start is the only user.
@@ -917,6 +949,7 @@ class GuideSplitNet(nn.Module):
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
+                f"tie_K={self.tie_K}, gate={L.use_gate}, "
                 f"sym_keys={L.sym_keys}, guide_logit0={self.guide_logit0}, "
                 f"residual={L.residual}, code_l1={L.code_l1}, "
                 f"sens_net={self.sens_net is not None}, guide_net={self.guide_net is not None}, "
