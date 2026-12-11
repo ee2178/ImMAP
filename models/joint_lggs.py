@@ -99,7 +99,7 @@ class JointLGGSNet(nn.Module):
                  theta0=0.0, degrees=0, prox_degrees=1, dK=5, nheads=1, sim_fun="pidistance",
                  rho0=1.0, gamma0=0.8, rho_inv=True, init_strategy="semi_orthogonal",
                  attn_backend="gather", flex_block_size=128, spectral_init=True,
-                 qk_init="randn"):
+                 qk_init="randn", trim_dead=False):
         super().__init__()
         K, K0 = int(K), int(K0)
         if not 0 <= K0 <= K:
@@ -128,6 +128,13 @@ class JointLGGSNet(nn.Module):
             tie_transforms_(jl)            # W_theta, W_phi, W_alpha, W_beta, gamma shared, as LGGS
             layers += jl
         self.layers = nn.ModuleList(layers)
+        # trim_dead (2026-12-11): the last sweep is its primal step alone and the parameters that
+        # can never train (its dual step; layer 0's primal step, a cold start) become buffers --
+        # models/lpds.py::trim_dead_lpds_layers_. Same outputs (both contrasts), same keys.
+        self.trim_dead = bool(trim_dead)
+        if self.trim_dead:
+            from models.lpds import trim_dead_lpds_layers_
+            trim_dead_lpds_layers_(self, "layers", self.layers, cold_start=True)
 
     # -- the guide's operator ---------------------------------------------------------------
     @staticmethod
@@ -143,6 +150,9 @@ class JointLGGSNet(nn.Module):
         from E with the side's sampled lines (`guide_operator`, the target's maps)."""
         if E is None or guide is None:
             raise ValueError("JointLGGSNet needs the operator E and the side k-space `guide`")
+        if state is not None and state[1] is not None and getattr(self, "trim_dead", False):
+            raise ValueError("a warm start runs layer 0 as a full sweep, whose primal step "
+                             "trim_dead froze: build the net with trim_dead=False to warm-start")
         if guide.dim() == 5:
             if guide.shape[1] != 1:
                 raise ValueError(f"JointLGGSNet takes one side scan, got {guide.shape[1]}")

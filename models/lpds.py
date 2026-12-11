@@ -84,6 +84,11 @@ class LPDSLayer(nn.Module):
     # inside, as a tilt of the dual. Set per instance by PDVCycle; a layer
     # that never receives `pi` (any fine level, any flat LPDS) ignores it.
     fas_dual = "legacy"
+    # The LAST sweep of a net with trim_dead: the primal step alone. Its over-relaxation and dual
+    # step feed nothing the output reads (scripts/dead_param_scan.py), so they are skipped and z is
+    # passed through. Set by the net (trim_dead_lpds_layers_); a class default, so checkpoints and
+    # deepcopies of untrimmed layers are untouched.
+    primal_only = False
 
     def __init__(self, C, M, P=7, stride=1, lam0=1e-2, tau0=1e-1, theta0=1e-1,
                  degrees=0, is_complex=True, window=1, Mh=None, prox_kws=None):
@@ -149,6 +154,10 @@ class LPDSLayer(nn.Module):
         if pi_x is not None:
             residual = residual - pi_x
         x_new = x - tau * residual
+        if self.primal_only:
+            # the net's last sweep (trim_dead): nothing reads this layer's dual step, so it is
+            # skipped; z goes out as it came in
+            return (x_new, z), cache
 
         x_bar = x_new + theta * (x_new - x)          # over-relaxation
 
@@ -199,6 +208,30 @@ class LPDSLayer(nn.Module):
         set_weight(self.analysis, self.analysis.weight / scale)
         set_weight(self.synthesis, self.synthesis.weight / scale)
         return L
+
+
+def trim_dead_lpds_layers_(root, path, layers, cold_start=True):
+    """trim_dead for a stack of LPDS-type sweeps (`root.<path>` = `layers`), after init:
+
+    * the LAST sweep runs its primal step alone (`primal_only`): its over-relaxation theta, its
+      analysis (and guide_analysis) and its prox's own thresholds feed nothing the output reads;
+    * with a cold start (layer 0 makes no primal step: z = prox(A y~)), layer 0's synthesis, tau
+      and theta never act.
+
+    Those parameters become buffers (models/base.py::demote_dead_params_), shared transforms
+    excepted. The output, its gradients and every checkpoint's keys are unchanged. Returns the
+    number of values demoted. K < 2 is left alone (one layer IS the cold start)."""
+    from models.base import demote_dead_params_
+    K = len(layers)
+    if K < 2:
+        return 0
+    last = layers[-1]
+    last.primal_only = True
+    dead = [f"{path}.{K - 1}.{n}" for n in ("analysis", "guide_analysis", "prox", "theta")
+            if getattr(last, n, None) is not None]
+    if cold_start:
+        dead += [f"{path}.0.{n}" for n in ("synthesis", "tau", "theta")]
+    return demote_dead_params_(root, dead)
 
 
 def make_lpds_layer(C, M, spectral_init=True, **kws):

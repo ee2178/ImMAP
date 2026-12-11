@@ -323,6 +323,11 @@ class GuideSplitLayer(nn.Module):
     COMMUTE_GATE = True
     FUSED_DUAL = True
 
+    # trim_dead (GuideSplitNet.trim_dead_layers_): 0 a full sweep; 1 the second-to-last (no z_s,
+    # no guided keys, z_g only if joint); 2 the last (the primal step(s) alone, _primal_only).
+    # A class default, so untrimmed nets and their checkpoints are untouched.
+    tail = 0
+
     def __init__(self, M=64, Ms=None, P=7, stride=2, joint=False, lam_t0=1e-3, lam_g0=1e-2,
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
@@ -613,12 +618,33 @@ class GuideSplitLayer(nn.Module):
         return tuple(prox(code if zs is None else zs[i] + code, sigma, None)[0]
                      for i, (prox, code) in enumerate(pairs))
 
+    def _primal_only(self, state, y_t, E_t, sigma, y_g, E_g, planar):
+        """The net's LAST sweep under trim_dead: the primal step(s) alone, x (and, joint, g) from
+        the incoming duals. The latent step, the gates and every dual update after it feed nothing
+        the output reads, so they are not taken; s and the duals pass through."""
+        x, g, s, z_t, z_g, z_s = state[:6]
+        zc = state[6:]
+        tau_x, th = self.tau_x(sigma, ref=x), self.theta(sigma, ref=x)
+        step = compile_glue.compiled(_primal_step) if planar else _primal_step
+        zt_all = z_t + zc[0] if self.code_l1 else z_t
+        x_new, _ = step(x, gram(E_t, x, planar) - y_t, self.B_t(zt_all), tau_x, th)
+        g_new = g
+        if self.joint:
+            if y_g is None:
+                raise ValueError("a joint GuideSplitLayer needs the guide's y~_g (and E_g)")
+            zg_all = z_g + zc[1] if self.code_l1 else z_g
+            g_new, _ = step(g, gram(E_g, g, planar) - y_g, self.B_g(zg_all),
+                            self.tau_g(sigma, ref=g), th)
+        return (x_new, g_new, s, z_t, z_g, z_s) + zc
+
     def forward(self, state, y_t, E_t=None, sigma=None, y_g=None, E_g=None, h=None, cache=None,
                 Ag=None):
         """`Ag`: A_g g when the net computed it once (GuideSplitNet(tie_A_g=True), guided)."""
         x, g, s, z_t, z_g, z_s = state[:6]
         zc = state[6:]                               # code_l1's (z_x[, z_gx]); () without
         planar = not x.is_complex()                  # the planar state (GuideSplitNet)
+        if self.tail == 2:
+            return self._primal_only(state, y_t, E_t, sigma, y_g, E_g, planar), cache
         he = self._h(h)
         if Ag is None:                               # guided: g = w, so this is A_g w throughout
             Ag = self.A_g(g)
@@ -642,15 +668,20 @@ class GuideSplitLayer(nn.Module):
         lstep = compile_glue.compiled(_glue_latent_step) if planar else _glue_latent_step
         s_new, s_bar = lstep(s, z_s, self.Kh(self.Wh_t, a_t, z_t, he),
                              self.Kh(self.Wh_g, a_g, z_g), tau_s, th)
-        if self.joint:
-            Ag_bar = self.A_g(g_bar)
-            v = [_w(self.Wh_g, Ag_bar)]
-        else:
-            Ag_bar, v = Ag, [_w(self.Wh_g, Ag)]
+        Ag_bar = self.A_g(g_bar) if self.joint else Ag
         Ax_bar = self.A_t(x_bar)
+        z_t = self._dual_update(self.prox_t, z_t, Ax_bar, self.W_t, a_t, s_bar, sigma, he)
+        if self.tail == 1:
+            # the net's second-to-last sweep (trim_dead): z_s and the guided keys feed only the
+            # last sweep's latent step, which it does not take; z_g likewise, unless joint (the
+            # last sweep's guide step reads it)
+            if self.joint:
+                z_g = self._dual_update(self.prox_g, z_g, Ag_bar, self.W_g, a_g, s_bar, sigma)
+            zc = self._code_duals(zc, Ax_bar, Ag_bar, sigma)
+            return (x_new, g_new, s_new, z_t, z_g, z_s) + zc, cache
+        v = [_w(self.Wh_g, Ag_bar)]
         if self.sym_keys:
             v = [_w(self.Wh_t, Ax_bar)] + v                  # the target keys R(s) too
-        z_t = self._dual_update(self.prox_t, z_t, Ax_bar, self.W_t, a_t, s_bar, sigma, he)
         z_g = self._dual_update(self.prox_g, z_g, Ag_bar, self.W_g, a_g, s_bar, sigma)
         z_s, cache = self.prox_s(z_s + s_bar, v, sigma, cache)
         zc = self._code_duals(zc, Ax_bar, Ag_bar, sigma)
@@ -698,7 +729,7 @@ class GuideSplitNet(nn.Module):
                  zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
                  guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None,
                  residual="l1", mu_t0=0.1, mu_g0=1.0, code_l1=False, lam_x0=1e-3,
-                 gate=True, tie_K=False, tie_adjoint=False):
+                 gate=True, tie_K=False, tie_adjoint=False, trim_dead=False):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -793,6 +824,42 @@ class GuideSplitNet(nn.Module):
                 raise ValueError("guide_net and sens_net together are not implemented")
             self.guide_net, self.guide_net_spec = load_frozen_guide_net(guide_net)
             self.guide_domain = "kspace"
+        # trim_dead (2026-12-11): the sweeps after the output's last read -- trim_dead_layers_
+        self.trim_dead = bool(trim_dead)
+        if self.trim_dead:
+            self.trim_dead_layers_()
+
+    def trim_dead_layers_(self):
+        """The output is the last sweep's x (and, joint, g), and each sweep takes its primal step
+        FIRST, from the duals the sweep before it left. So the last sweep needs its primal step
+        alone, and the one before it only what that step reads: z_t (and its code dual) -- and,
+        joint, z_g. Everything else there -- the last sweep's latent step, gates, dual updates,
+        A's and K's; the second-to-last's z_s, guided keys and (guided) z_g -- feeds nothing
+        (scripts/dead_param_scan.py found exactly these with no gradient). Those steps are skipped
+        (GuideSplitLayer.tail) and their parameters become buffers (models/base.py::
+        demote_dead_params_; shared ones -- tie_K, tie_A_g, R(s)'s tied transforms, the gate_dK
+        gates -- stay). Same output and gradients, same checkpoint keys."""
+        from models.base import demote_dead_params_
+        K = len(self.layers)
+        if K < 2:
+            return 0
+        last = K - 1
+        self.layers[last].tail = 2
+        dead = [f"layers.{last}.{n}" for n in ("A_t", "A_g", "W_t", "W_g", "Wh_t", "Wh_g",
+                                                "gate_t", "gate_g", "prox_t", "prox_g", "prox_s",
+                                                "tau_s", "theta", "prox_x", "prox_gx")
+                if getattr(self.layers[last], n, None) is not None]
+        if K >= 3:                     # layer 0's duals also serve its cold start: keep them
+            pen = K - 2
+            self.layers[pen].tail = 1
+            names = ["prox_s"]
+            if not self.joint:
+                names.append("prox_g")
+                if not self.layers[pen].tie_adjoint:     # tied: W_g is also Wh_g, which stays
+                    names.append("W_g")
+            dead += [f"layers.{pen}.{n}" for n in names
+                     if getattr(self.layers[pen], n, None) is not None]
+        return demote_dead_params_(self, dead)
 
     def train(self, mode=True):
         super().train(mode)

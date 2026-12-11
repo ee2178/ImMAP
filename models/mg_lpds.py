@@ -62,7 +62,7 @@ import torch.nn as nn
 from models.base import batched_projection, project_conv, set_weight
 from models.components import to_complex, to_planar
 from models.level_trace import LevelTraceMixin
-from models.lpds import LPDSLayer, LPDSStack, make_lpds_layer
+from models.lpds import LPDSLayer, LPDSStack, make_lpds_layer, trim_dead_lpds_layers_
 from models.multigrid import (_ChannelScale, identity_widen_weight,
                               widen_filter, widen_prox_)
 from models.prox import FenchelProx, GroupThreshold, PixelConv, SoftThreshold
@@ -822,7 +822,7 @@ class MGLPDSNet(LevelTraceMixin, nn.Module):
                  coarse_op="galerkin", fas_dual="legacy", fas_copies="untied",
                  fas_parent_pi=False, alpha_mode="free", alpha_range=None,
                  alpha_z_zero=False, lam_level_scale=1.0, cg_init=False,
-                 cg_fact_init=1.0, scale_norm=False):
+                 cg_fact_init=1.0, scale_norm=False, trim_dead=False):
         super().__init__()
         # scale_norm (exp22, 2026-11-05): run the net on y / s with noise level sigma / s,
         # and scale the result back by s. Everything but the thresholds is linear, so this
@@ -911,9 +911,21 @@ class MGLPDSNet(LevelTraceMixin, nn.Module):
                 lam_level_scale=lam_level_scale, **layer_kws))
             if fas_dual == "gradient":
                 _check_gradient_fas_proxes(self)
+        # trim_dead (2026-12-11), plain LPDS only: the last sweep is its primal step alone and the
+        # parameters that can never train (its dual step; layer 0's primal step, a cold start)
+        # become buffers -- models/lpds.py::trim_dead_lpds_layers_. Same output and checkpoint keys.
+        self.trim_dead = bool(trim_dead)
+        if self.trim_dead:
+            if iters is not None:
+                raise NotImplementedError("trim_dead covers the plain LPDS stack, not V-cycles")
+            trim_dead_lpds_layers_(self, "net.layers", self.net.layers, cold_start=True)
 
     # ----------------------------------------------------------------------
     def forward(self, y, E=None, sigma=None, state=None):
+        if state is not None and state[1] is not None and getattr(self, "trim_dead", False):
+            raise ValueError("a warm start runs layer 0 as a full sweep, whose primal step "
+                             "trim_dead froze (the cold start never trains it): build the net "
+                             "with trim_dead=False to warm-start it")
         if E is None:
             E = Identity()
         if not self.scale_norm:

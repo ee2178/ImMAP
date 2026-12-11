@@ -59,6 +59,40 @@ _BATCH = None
 _ONCE = None        # ids already handled inside the current batched_projection()
 
 
+def demote_dead_params_(root, dead):
+    """Turn the parameters an unrolled net can never train into buffers (2026-12-11).
+
+    `dead`: module paths under `root` (e.g. "layers.29.analysis") whose parameters get no gradient
+    by construction -- the steps after the last primal update, a cold-start layer's primal-step
+    weights. A parameter there that is ALSO reachable through a live path (a shared transform, a
+    tied map) stays a parameter. Buffers keep their state_dict keys and values, so a checkpoint
+    loads into the trimmed net and the untrimmed one alike; they leave `parameters()`, so the
+    optimizer and the parameter count stop carrying them. Returns the number of values demoted.
+    """
+    dead = tuple(str(d) for d in dead)
+
+    def is_dead(path):
+        return any(path == d or path.startswith(d + ".") for d in dead)
+
+    live = set()
+    for path, m in root.named_modules(remove_duplicate=False):
+        if not is_dead(path):
+            live.update(id(p) for p in m._parameters.values() if p is not None)
+    n, seen = 0, set()
+    for path, m in root.named_modules(remove_duplicate=False):
+        if not is_dead(path):
+            continue
+        for name, p in list(m._parameters.items()):
+            if p is None or id(p) in live:
+                continue
+            del m._parameters[name]
+            m.register_buffer(name, p.detach())
+            if id(p) not in seen:
+                seen.add(id(p))
+                n += p.numel()
+    return n
+
+
 def project_once(obj):
     """True the FIRST time `obj` is seen inside a `batched_projection()`; always True outside.
 

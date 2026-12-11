@@ -600,6 +600,15 @@ ESPIRIT_SPEED = dict(espirit_method="fast", espirit_subspace="gram")
 # 0.13% NRMSE, PD 0.23% -> 0.08%) and the coil-map magnitude error ~40%
 # (scripts/smaps_offline_online_acs48.py). A cell's own online_smaps_kws can still override it.
 ONLINE_ESPIRIT_ROWSPACE = 0.02
+# TRIM THE DEAD END OF THE UNROLLING (2026-12-11, the user): an unrolled primal-dual net's output is
+# its last primal step, so the last sweep's dual / latent steps (and, GuideSplit, the second-to-
+# last's z_s and z_g) feed nothing, and a cold-start layer 0 never takes its primal step. trim_dead
+# skips those steps and makes their parameters buffers (the output and gradients unchanged, the
+# checkpoint keys too: tests/test_trim_dead.py). On for every new GuideSplit, LGGS, JointLGGS and
+# plain-LPDS config; a RESUMED run keeps the config.json it started with (bigpurple/guided_i2sb_knee.sbatch),
+# so nothing running changes. Found with scripts/dead_param_scan.py.
+TRIM_DEAD = True
+TRIM_DEAD_TYPES = ("GuideSplit", "LGGS", "MGLPDSNet", "JointLGGS")
 
 # THE DEFAULT PRIOR SETTINGS (the user, 2026-12-05): every NEW LGGS / guide-split cell starts from
 # DUALCDL_LGGS -- 3x3 guide windows, Mh 16, the adjacency rebuilt every layer (dK 1, unblended),
@@ -1307,6 +1316,10 @@ def make_config(r, model, g, grid):
         cfg["model"]["params"].update(spec["model_params"])
         if spec.get("model_comment"):
             cfg["model"]["_comment"] = spec["model_comment"]
+    mp = cfg["model"]["params"]
+    if (TRIM_DEAD and cfg["model"]["type"] in TRIM_DEAD_TYPES and "trim_dead" not in mp
+            and not (cfg["model"]["type"] == "MGLPDSNet" and not isinstance(mp.get("K"), int))):
+        mp["trim_dead"] = True                      # MGLPDSNet: the plain stack only
     if spec.get("transfer"):
         # the frozen guide transfer: the pretrained cell's best-validation weights
         ct = spec["transfer"]

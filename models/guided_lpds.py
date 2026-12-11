@@ -73,7 +73,7 @@ from models.guided_prox import (GuidedGroupThreshold, ProjectedGuide,
 from models.base import batched_projection, project_conv, set_weight
 from models import compile_glue
 from models.components import to_complex, to_planar
-from models.lpds import LPDSLayer, _per_channel, gram
+from models.lpds import LPDSLayer, _per_channel, gram, trim_dead_lpds_layers_
 from models.sb_schedule import BridgeScheduleMixin
 from operators.identity import Identity
 from operators.padding import calc_pad_2d, unpad
@@ -323,6 +323,8 @@ class GuidedLPDSLayer(LPDSLayer):
 
             x_bar = x_new + theta * (x_new - x)
 
+        if self.primal_only:                      # the net's last sweep (trim_dead): no dual step
+            return (x_new, z), cache
         if guide_fn is not None:                  # the guide at THIS layer's fresh iterate
             v = self.guide_latents(guide_fn(x_new, cache), planar=planar)
         u = z + self.analysis(x_bar)
@@ -445,7 +447,7 @@ class LGGSNet(nn.Module):
                  separate_guide_w=False, separate_guide_conv=False, trust_codes=False,
                  trust_delta0=0.1, trust_cg_iters=5, trust_cg_iters0=10, guided=True,
                  qk_init="randn", guide_key="pixel", guide_key_width=None, anchor=0.0,
-                 complex_proj=False, zero_mean_analysis=False):
+                 complex_proj=False, zero_mean_analysis=False, trim_dead=False):
         """W_theta, W_phi, W_alpha, W_beta and gamma are ONE set shared by the K layers (as in
         Sljiva's LGGS runs, `share:` in config/guided_lpdsnet.yaml, and the paper, Sec. IV-A);
         eta, theta, A, B, tau and rho stay per layer. There is no untied variant. A checkpoint
@@ -575,6 +577,13 @@ class LGGSNet(nn.Module):
         # a pre-hook, not a load_state_dict override: it runs at any nesting depth (an
         # override is skipped when a parent model's load_state_dict recurses into this one)
         self._register_load_state_dict_pre_hook(_refuse_untied)
+        # trim_dead (2026-12-11): the last sweep is its primal step alone and the parameters that
+        # can never train (that sweep's dual step; the cold-start layer's primal step) become
+        # buffers -- models/lpds.py::trim_dead_lpds_layers_. Same output, same checkpoint keys.
+        self.trim_dead = bool(trim_dead)
+        self.cold_start = z_init == "prox"
+        if self.trim_dead:
+            trim_dead_lpds_layers_(self, "layers", self.layers, cold_start=self.cold_start)
 
     def train(self, mode=True):
         super().train(mode)
@@ -622,6 +631,11 @@ class LGGSNet(nn.Module):
 
     # -- forward -------------------------------------------------------------
     def forward(self, y, guide=None, E=None, sigma=None, state=None):
+        if (state is not None and state[1] is not None and getattr(self, "trim_dead", False)
+                and self.cold_start):
+            raise ValueError("a warm start runs layer 0 as a full sweep, whose primal step "
+                             "trim_dead froze (the cold start never trains it): build the net "
+                             "with trim_dead=False to warm-start it")
         if not self.guided:
             guide = None
         if E is None:
