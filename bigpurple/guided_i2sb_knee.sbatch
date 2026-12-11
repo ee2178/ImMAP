@@ -67,6 +67,11 @@ CONDA_BASE="$(conda info --base 2>/dev/null)"
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate env || { echo "conda activate env failed" >&2; exit 1; }
 export PYTHONNOUSERSITE=1
+# CPU threads for torch's intra-op pool (2026-12-11). Unset, torch spins up one per allocated core
+# (16), and every CPU op in a step waits for the slowest of them: when another job's threads land on
+# our cores (seen on gl40s-8016 and -8014), a 0.4 s step became 4.6 s with the GPU at 0%. The GPU
+# does the work; 4 threads are plenty for what is left on the CPU.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 IMMAP_ROOT="${IMMAP_ROOT:-$HOME/scratch/ImMAP}"
 cd "$IMMAP_ROOT" || { echo "no such dir: $IMMAP_ROOT" >&2; exit 1; }
 mkdir -p bigpurple/logs

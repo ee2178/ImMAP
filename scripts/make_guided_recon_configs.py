@@ -593,6 +593,13 @@ for _base in ("lggs", "lggs_guide_w", "lggs_guide_conv"):
 # reference (max 1.4e-3 inside the object; scripts/bench_vs_dualcdl.py espirit). Every newly
 # generated config gets it; a run resumes from its own saved config, so running cells keep theirs.
 ESPIRIT_SPEED = dict(espirit_method="fast", espirit_subspace="gram")
+# THE ONLINE MAPS' SINGULAR-VALUE CUT (2026-12-11, the user): ESPIRiT's row-space threshold for the
+# online maps, 0.02 (was physics/smaps.py's 0.05). The online calibration is small (the R8 mask's
+# ~15 centre lines x 32 readout rows, kernel 4) and 0.05 dropped real coil information: against the
+# offline maps, 0.02 cut the SENSE error floor in the foreground 1.4-3x (PDFS worst slice 0.40% ->
+# 0.13% NRMSE, PD 0.23% -> 0.08%) and the coil-map magnitude error ~40%
+# (scripts/smaps_offline_online_acs48.py). A cell's own online_smaps_kws can still override it.
+ONLINE_ESPIRIT_ROWSPACE = 0.02
 
 # THE DEFAULT PRIOR SETTINGS (the user, 2026-12-05): every NEW LGGS / guide-split cell starts from
 # DUALCDL_LGGS -- 3x3 guide windows, Mh 16, the adjacency rebuilt every layer (dK 1, unblended),
@@ -1253,7 +1260,8 @@ def make_config(r, model, g, grid):
         mri["online_smaps_kws"] = {}
     if mri.get("online_smaps") == "espirit":
         # the fast online ESPIRiT (ESPIRIT_SPEED) under any of the grid's or the cell's options
-        mri["online_smaps_kws"] = dict(ESPIRIT_SPEED, **(mri.get("online_smaps_kws") or {}))
+        mri["online_smaps_kws"] = dict(ESPIRIT_SPEED, thresh_rowspace=ONLINE_ESPIRIT_ROWSPACE,
+                                       **(mri.get("online_smaps_kws") or {}))
     if spec.get("online_smaps_kws"):
         # a cell's own online-map options on top of the grid's (e.g. phase_correct)
         mri["online_smaps_kws"] = dict(mri.get("online_smaps_kws") or {},
