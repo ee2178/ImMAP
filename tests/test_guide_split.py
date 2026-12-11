@@ -703,5 +703,63 @@ def test_tied_maps_and_no_gate():
             assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
 
 
+def test_tie_adjoint():
+    """tie_adjoint: each layer's Wh_t, Wh_g is exactly W_t^H, W_g^H of THAT layer (K stays per
+    layer), complex and planar; no parameters or state_dict entries of its own; the same net as an
+    untied one whose learned adjoints are set to W^H; planar = complex, guided and joint."""
+    from models.guide_split import AdjointConv1x1
+    L = GuideSplitLayer(M=8, Ms=6, P=5, stride=2, joint=True, k_heads=2, tie_adjoint=True)
+    L.init_filters()
+    with torch.no_grad():                                   # off the semi-orthogonal init
+        for W in (L.W_t, L.W_g):
+            W.weight = crandn(8, 6, 1, 1)
+    s, z = crandn(2, 6, 8, 6), crandn(2, 8, 8, 6)
+    for W, Wh in ((L.W_t, L.Wh_t), (L.W_g, L.Wh_g)):
+        assert isinstance(Wh, AdjointConv1x1) and Wh.fwd is W
+        assert torch.allclose(inner(W(s), z), inner(s, Wh(z)), rtol=1e-4, atol=1e-4)
+        zp = torch.cat((z.real, z.imag), dim=1)             # planar in, planar out
+        out = Wh(zp)
+        assert torch.allclose(torch.complex(out[:, :6], out[:, 6:]), Wh(z), atol=1e-5)
+        assert torch.allclose(Wh.weight[:, :, 0, 0], W.weight[:, :, 0, 0].T.conj())
+
+    base = dict(SMALL, Ms=4, k_Mh=None, gate_dK=2)
+    torch.manual_seed(7)
+    tied = GuideSplitNet(K=3, tie_adjoint=True, **base)
+    for k, Lk in enumerate(tied.layers):                   # deepcopy kept each layer's own W
+        assert Lk.Wh_t.fwd is Lk.W_t and Lk.Wh_g.fwd is Lk.W_g
+        if k:
+            assert Lk.W_t is not tied.layers[0].W_t
+    assert not any(".Wh_" in n for n in tied.state_dict())
+    free = GuideSplitNet(K=3, **base)
+    n_t, n_f = (sum(p.numel() for p in m.parameters()) for m in (tied, free))
+    assert n_f - n_t == 3 * 2 * (2 * 8 * 4)                # 2 complex 8 x 4 maps per layer
+    res = free.load_state_dict(tied.state_dict(), strict=False)
+    assert not res.unexpected_keys and all(".Wh_" in k for k in res.missing_keys)
+    with torch.no_grad():
+        for Lf, Lt in zip(free.layers, tied.layers):
+            for Wh, W in ((Lf.Wh_t, Lt.W_t), (Lf.Wh_g, Lt.W_g)):
+                Wh.weight = W.weight.transpose(0, 1).conj()
+    E = operator()
+    x_gt, w = crandn(1, 1, 32, 24), crandn(1, 1, 32, 24)
+    y = E.forward(x_gt)
+    xt, _ = tied(y, guide=w, E=E)
+    xf, _ = free(y, guide=w, E=E)
+    assert torch.allclose(xt, xf, rtol=1e-5, atol=1e-6), (xt - xf).abs().max()
+    (xt - x_gt).abs().pow(2).mean().backward()
+    assert float(tied.layers[1].W_t.conv_real.weight.grad.abs().sum()) > 0
+
+    for kws, joint in ((dict(SMALL, Ms=4, k_Mh=None, tie_adjoint=True), False),
+                       (dict(SMALL, Ms=6, tie_adjoint=True, residual="l2"), True)):
+        (o0, g0), (o1, g1) = (_run(kws, p, joint) for p in (False, True))
+        for a, b in zip(o0, o1):
+            assert torch.allclose(a, b, rtol=1e-4, atol=1e-5), (kws, (a - b).abs().max())
+        for n in set(g0) ^ set(g1):                         # compiled glue: zero, not None
+            assert float((g0.get(n, g1.get(n))).abs().max()) == 0.0, n
+        top = max(float(v.norm()) for v in g0.values())
+        for n in set(g0) & set(g1):
+            err = float((g0[n] - g1[n]).norm())
+            assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, err, float(g0[n].norm()))
+
+
 if __name__ == "__main__":
     main()

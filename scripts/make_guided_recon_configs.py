@@ -809,6 +809,46 @@ MODELS["guide_split_ms32_dualcdl_tied_nogate_l2x"] = dict(
         type="GuideSplit", params=dict(
             MODELS["guide_split_ms32_dualcdl_tied_nogate_l1x"]["model"]["params"],
             residual="l2", mu_t0=0.1, mu_g0=1.0)))
+# THE TIE x WIDTH x RESIDUAL GRID (2026-12-11, the user): after the ladder (code_l1 dropped: it
+# cost ~0.2 dB with l1 couplings, nothing with l2), the two questions left -- does tying the 1x1
+# latent maps and A_g across layers (LGGS's sharing, ~2.6x fewer parameters) cost accuracy, and
+# does the latent width Ms help the l1 coupling the way it helps l2 (Ms 169 ahead of 32 at every
+# checkpoint)? Every cell is the finished guide_split_ms32_dualcdl (gated, gate_dK 5, DualCDL
+# prior) with only these changed:
+#   width     Ms in 16 (= Mh, 2026-12-11), 32, 81 (9^2), 169 (= M, the full code: GGT reaches every code)
+#   residual  "l1" (soft-threshold coupling) or "l2" (QuadraticDual, mu_t0 0.1, mu_g0 1)
+#   tie       untied, or "_tied": tie_K + tie_A_g, or "_adj": K untied, its adjoint tied,
+#             K^H = W^H exactly (tie_adjoint; 2026-12-11, the user: K is only a matrix multiply,
+#             so a learned second map for its adjoint has no place in the unrolling -- halves the
+#             per-layer latent maps, the threshold's W's stay LGGS's shared ones)
+# Names: guide_split_ms{Ms}_dualcdl[_l2][_tied|_adj]. The gate stays on throughout (one change from the
+# finished runs); the Ms 32 pair _tied / _tied_nogate measures the gate on its own.
+#     MODELS="<missing cells>" GUIDE_ACCELS=1 SUPPORT_MASK=1 sbatch --array=0-(n-1) ...
+GRID_MS = (16, 32, 81, 169)
+GRID_RESIDUALS = ("l1", "l2")
+GRID_TIE = {None: {}, "tied": dict(tie_K=True, tie_A_g=True), "adj": dict(tie_adjoint=True)}
+
+
+def grid_cell(ms, residual, tie):
+    return (f"guide_split_ms{ms}_dualcdl" + ("_l2" if residual == "l2" else "")
+            + (f"_{tie}" if tie else ""))
+
+
+for _ms in GRID_MS:
+    for _res in GRID_RESIDUALS:
+        for _tie, _tie_kw in GRID_TIE.items():
+            _cell = grid_cell(_ms, _res, _tie)
+            _kw = dict(Ms=_ms)
+            if _res == "l2":
+                _kw.update(residual="l2", mu_t0=0.1, mu_g0=1.0)
+            _kw.update(_tie_kw)
+            _spec = dict(MODELS["guide_split_ms32_dualcdl"], model=dict(
+                type="GuideSplit", params=dict(
+                    MODELS["guide_split_ms32_dualcdl"]["model"]["params"], **_kw)))
+            if _cell in MODELS:
+                # the cells that already ran under these names must be the same nets
+                assert MODELS[_cell]["model"] == _spec["model"], _cell
+            MODELS[_cell] = _spec
 MODELS["guide_split_joint_sym_glogit_gacs_l2x"] = dict(
     MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
         type="GuideSplit", params=dict(

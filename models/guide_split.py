@@ -228,6 +228,47 @@ def _glue_neg_scale(a, s):
     return -(a * s)
 
 
+class AdjointConv1x1(nn.Module):
+    """W^H for a complex 1x1 Conv2d W, with no parameters of its own (GuideSplitLayer(tie_adjoint=
+    True), 2026-12-11): K is a matrix multiply per pixel, so its adjoint is the conjugate transpose,
+    not a second learned map. Reads W's weights at every call, so it follows W through training,
+    `.to()` and load_state_dict. Complex or planar ([re; im], channel m pairs with m + M) codes in,
+    the same form out: the planar map is the transpose of W's real block weight
+
+        [ wr  -wi ]^T   [ wr^T   wi^T ]
+        [ wi   wr ]   = [ -wi^T  wr^T ]   (rows: the 2 Ms outputs; columns: the 2 M inputs)."""
+
+    def __init__(self, W):
+        super().__init__()
+        self._fwd = [W]          # a list: W is the layer's own submodule, not registered twice
+
+    @property
+    def fwd(self):
+        return self._fwd[0]
+
+    @property
+    def weight(self):
+        """(Ms, M, 1, 1) complex: W^H, for readers of a Conv2d's .weight."""
+        return self.fwd.weight.transpose(0, 1).conj()
+
+    def _block(self):
+        wr = self.fwd.conv_real.weight[:, :, 0, 0]          # (M, Ms)
+        wi = self.fwd.conv_imag.weight[:, :, 0, 0]
+        top = torch.cat((wr.t(), wi.t()), dim=1)
+        bot = torch.cat((-wi.t(), wr.t()), dim=1)
+        return torch.cat((top, bot), dim=0)[:, :, None, None]   # (2 Ms, 2 M, 1, 1)
+
+    def forward(self, z):
+        if z.is_complex():
+            out = F.conv2d(torch.cat((z.real, z.imag), dim=1), self._block())
+            n = out.shape[1] // 2
+            return torch.complex(out[:, :n], out[:, n:])
+        return F.conv2d(z, self._block())
+
+    def extra_repr(self):
+        return "adjoint of a 1x1 complex conv (no parameters)"
+
+
 def _w(W, x):
     """W x, or x itself when the map is absent (GuideSplitLayer(direct=True): no K)."""
     return x if W is None else W(x)
@@ -286,11 +327,14 @@ class GuideSplitLayer(nn.Module):
                  lam_s0=1e-3, tau0=0.5, tau_s0=0.5, theta0=0.0, degrees=0, prox_degrees=None,
                  k_Mh=32, k_heads=1, prox_kws=None, gate_dK=None, zero_mean_analysis=False,
                  direct=False, sym_keys=False, residual="l1", mu_t0=0.1, mu_g0=1.0,
-                 code_l1=False, lam_x0=1e-3, gate=True):
+                 code_l1=False, lam_x0=1e-3, gate=True, tie_adjoint=False):
         super().__init__()
         # gate (2026-12-10): False drops the 1x1 attention, K_c s = W_c (h_c (.) s) -- the gates
         # of the trained g1 nets came out nearly flat. No Gate1x1 parameters then.
         self.use_gate = bool(gate)
+        # tie_adjoint (2026-12-11, the user): K^H is the conjugate transpose of K, not a second
+        # learned map -- K is only a matrix multiply. Halves the latent maps; K stays per layer.
+        self.tie_adjoint = bool(tie_adjoint)
         # code_l1 (2026-12-10): LPDSNet's analysis sparsity on each primal image's OWN codes,
         # lam_x ||A_t x||_1 (and lam_x ||A_g g||_1, joint), through the same A_t the coupling
         # term uses -- the codes themselves sparse, then pulled toward K_t s. One more M-channel
@@ -334,14 +378,18 @@ class GuideSplitLayer(nn.Module):
         self.A_g = Conv2d(1, M, P, stride=stride, bias=False, complex=True)
         self.B_g = (ConvTranspose2d(M, 1, P, stride=stride, bias=False, complex=True)
                     if self.joint else None)
-        # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints, untied).
+        # K = gate x W (latent -> each contrast's codes); Kh = Wh x gate (the adjoints: learned,
+        # or with tie_adjoint W^H exactly).
         # Ms < M: W expands the low-rank latent as LGGS's W_beta^T does, Wh compresses as W_alpha
         if self.direct:
             self.W_t = self.W_g = self.Wh_t = self.Wh_g = None
         else:
             self.W_t, self.W_g = (Conv2d(Ms, M, 1, bias=False, complex=True) for _ in range(2))
-            self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True)
-                                    for _ in range(2))
+            if self.tie_adjoint:
+                self.Wh_t, self.Wh_g = AdjointConv1x1(self.W_t), AdjointConv1x1(self.W_g)
+            else:
+                self.Wh_t, self.Wh_g = (Conv2d(M, Ms, 1, bias=False, complex=True)
+                                        for _ in range(2))
         if self.use_gate:
             self.gate_t = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
             self.gate_g = Gate1x1(M, Ms, Mh=k_Mh, nheads=k_heads)
@@ -397,7 +445,7 @@ class GuideSplitLayer(nn.Module):
             if W is not None:
                 set_weight(W, Q[:, :, None, None])
         for Wh in (self.Wh_t, self.Wh_g):
-            if Wh is not None:
+            if Wh is not None and not isinstance(Wh, AdjointConv1x1):   # tied: W^H already
                 set_weight(Wh, Q.T.conj()[:, :, None, None])
         for gate in (self.gate_t, self.gate_g):
             if gate is not None and gate.direct:
@@ -650,7 +698,7 @@ class GuideSplitNet(nn.Module):
                  zero_mean_analysis=False, direct=False, tie_A_g=False, sym_keys=False,
                  guide_logit0=None, guide_logit_layers=None, sens_net=None, guide_net=None,
                  residual="l1", mu_t0=0.1, mu_g0=1.0, code_l1=False, lam_x0=1e-3,
-                 gate=True, tie_K=False):
+                 gate=True, tie_K=False, tie_adjoint=False):
         super().__init__()
         # tie_A_g (2026-12-04): one guide dictionary A_g for every layer; guided (not joint), the
         # guide is given, so A_g w is formed ONCE per forward and handed to every layer
@@ -682,7 +730,8 @@ class GuideSplitNet(nn.Module):
                                 k_heads=k_heads, prox_kws=prox_kws, gate_dK=gate_dK,
                                 zero_mean_analysis=zero_mean_analysis, direct=direct,
                                 sym_keys=sym_keys, residual=residual, mu_t0=mu_t0,
-                                mu_g0=mu_g0, code_l1=code_l1, lam_x0=lam_x0, gate=gate)
+                                mu_g0=mu_g0, code_l1=code_l1, lam_x0=lam_x0, gate=gate,
+                                tie_adjoint=tie_adjoint)
         proto.init_filters()
         if spectral_init:
             proto.spectral_normalize()
@@ -949,7 +998,7 @@ class GuideSplitNet(nn.Module):
         return (f"K={self.K}, M={L.M}, Ms={L.Ms}, joint={self.joint}, "
                 f"acs_cal={self.acs_cal is not None}, checkpoint_layers={self.checkpoint_layers}, "
                 f"gate_dK={L.gate_dK}, direct={L.direct}, tie_A_g={self.tie_A_g}, "
-                f"tie_K={self.tie_K}, gate={L.use_gate}, "
+                f"tie_K={self.tie_K}, gate={L.use_gate}, tie_adjoint={L.tie_adjoint}, "
                 f"sym_keys={L.sym_keys}, guide_logit0={self.guide_logit0}, "
                 f"residual={L.residual}, code_l1={L.code_l1}, "
                 f"sens_net={self.sens_net is not None}, guide_net={self.guide_net is not None}, "
