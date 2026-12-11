@@ -43,6 +43,18 @@ NUMERICAL GUARDS (always on; 2026-11-18). Identical to upstream wherever upstrea
   * NormUnet's Cholesky whitening of the 2x2 (re, im) covariance gets a tiny relative ridge, so a
     constant (or numerically degenerate) input cannot fail the factorisation.
 
+SPEED (off by default; 2026-12-11). A tgvn_full step is NOT compute-bound: on an L40S the
+convolutions are 27% of the GPU time and half is elementwise glue (scripts/time_guided_nets.py
+profile, .claude_bench/tgvn_speed.py) -- upstream's real-view complex multiply (slice, clone,
+stack), the centred FFT's shifts (narrow + cat per axis) and the CG's inner products, each run
+~24 times per cascade by the data term and the 10-iteration trust CG.
+
+  fast_glue         the cascades' coil expand / reduce and the CG's inner product as NATIVE
+                    complex ops: one complex multiply, torch.fft.(i)fftshift, the same ortho FFT.
+                    The same values to float32 roundoff; parameters and state dict unchanged.
+  compile_cascades  torch.compile each cascade (nn.Module.compile, static shapes: one graph per
+                    knee width), on top of fast_glue or not.
+
 BridgeTGVN is the I2SB regressor: known maps, complex output, the cascades started at the bridge
 state x_t instead of E^H y, and Phi conditioned on the bridge position (and on sigma_n).
 
@@ -56,10 +68,43 @@ import torch.nn as nn
 from models.sb_schedule import BridgeScheduleMixin
 from models.tgvn._upstream import (NormUnet, TGVN_1S, TGVN_Block, VarNetImage, complex_abs,
                                    inner, sens_expand, sens_reduce)
+
+_up_expand, _up_reduce, _up_inner = sens_expand, sens_reduce, inner
 from operators.accessors import get_mask, get_sensitivity_map
 
 
 _TINY = 1e-30        # float32-safe floor for the CG's divisors
+COMPILE_SHAPE_LIMIT = 64   # compile_cascades: graphs kept per cascade (one per input shape)
+_FFT_DIMS = (-2, -1)
+
+
+def _as_c(x):
+    """(..., 2) real view -> complex view (a copy only if the last axis is not unit-stride)."""
+    return torch.view_as_complex(x if x.stride(-1) == 1 and x.is_contiguous() else
+                                 x.contiguous())
+
+
+def _fast_expand(x, sens):
+    """sens_expand with native complex ops: fft2c(x * S), centred, ortho."""
+    z = _as_c(x) * _as_c(sens)
+    z = torch.fft.ifftshift(z, dim=_FFT_DIMS)
+    z = torch.fft.fftn(z, dim=_FFT_DIMS, norm="ortho")
+    return torch.view_as_real(torch.fft.fftshift(z, dim=_FFT_DIMS))
+
+
+def _fast_reduce(k, sens):
+    """sens_reduce with native complex ops: sum_c conj(S_c) ifft2c(k_c)."""
+    z = torch.fft.ifftshift(_as_c(k), dim=_FFT_DIMS)
+    z = torch.fft.ifftn(z, dim=_FFT_DIMS, norm="ortho")
+    z = torch.fft.fftshift(z, dim=_FFT_DIMS)
+    return torch.view_as_real((z * _as_c(sens).conj()).sum(dim=1, keepdim=True))
+
+
+def _fast_inner(a, b):
+    """upstream `inner`: Re <a, b> over the image, shaped (B, C, 1, 1) as upstream's."""
+    if a.shape != b.shape:
+        raise ValueError(f"inner: shapes differ, {tuple(a.shape)} vs {tuple(b.shape)}")
+    return torch.real(_as_c(a).conj() * _as_c(b)).sum(dim=_FFT_DIMS)[..., None, None]
 _RIDGE = 1e-6        # relative ridge on the whitening covariance
 
 
@@ -86,8 +131,14 @@ class _StableNormUnet(NormUnet):
 class _GuardedTGVNBlock(TGVN_Block):
     """Upstream TGVN_Block.forward with the trust-guidance CG's divisions floored."""
 
+    fast_glue = False               # class default: upstream's ops (set per instance by _guard_)
+
     def forward(self, current_image, ref_kspace, mask, second_kspace, sens_maps, delta,
                 sens_maps_second=None, num_iter=10):
+        if self.fast_glue:
+            sens_expand, sens_reduce, inner = _fast_expand, _fast_reduce, _fast_inner
+        else:
+            sens_expand, sens_reduce, inner = _up_expand, _up_reduce, _up_inner
         current_kspace = sens_expand(current_image, sens_maps)
         zero = torch.zeros(1, 1, 1, 1, 1).to(current_kspace)
         soft_dc = torch.where(mask, current_kspace - ref_kspace, zero)
@@ -115,11 +166,12 @@ class _GuardedTGVNBlock(TGVN_Block):
         return current_image - soft_dc - soft_asc - model_term
 
 
-def _guard_(net):
+def _guard_(net, fast_glue=False):
     """Swap in the guarded block and whitening, in place (parameters and state dict unchanged)."""
     for m in net.modules():
         if type(m) is TGVN_Block:
             m.__class__ = _GuardedTGVNBlock
+            m.fast_glue = bool(fast_glue)
         elif type(m) is NormUnet:
             m.__class__ = _StableNormUnet
     return net
@@ -169,7 +221,8 @@ class TGVN(nn.Module):
     guide_domain = "kspace"        # the loop passes the side k-space, not a side image
 
     def __init__(self, guided=True, num_cascades=12, sens_chans=8, sens_pools=4, chans=18,
-                 pools=4, cond_sigma=False, use_smaps=False, output="magnitude"):
+                 pools=4, cond_sigma=False, use_smaps=False, output="magnitude",
+                 fast_glue=False, compile_cascades=False):
         super().__init__()
         if output not in ("magnitude", "complex"):
             raise ValueError(f"output must be 'magnitude' or 'complex', got {output!r}")
@@ -191,7 +244,18 @@ class TGVN(nn.Module):
                 cascade.model = CondNormUnet(chans, pools, n_cond, noise_ch)
         if self.use_smaps:
             self.net.sens_net = None
-        _guard_(self.net)
+        self.fast_glue, self.compile_cascades = bool(fast_glue), bool(compile_cascades)
+        _guard_(self.net, fast_glue=self.fast_glue)
+        if self.compile_cascades:
+            # one static graph per input shape; the knee widths outnumber dynamo's default
+            # recompile limit (8), past which it falls back to eager without a word
+            import torch._dynamo
+            cfg = torch._dynamo.config
+            for key in ("recompile_limit", "cache_size_limit"):
+                if hasattr(cfg, key):
+                    setattr(cfg, key, max(int(getattr(cfg, key)), COMPILE_SHAPE_LIMIT))
+            for cascade in self.net.cascades:
+                cascade.compile(dynamic=False)
 
     # -- conditioning ---------------------------------------------------------
     def _cond_layout(self):
@@ -302,7 +366,9 @@ class TGVN(nn.Module):
     def extra_repr(self):
         return (f"guided={self.guided}, cascades={len(self.net.cascades)}, "
                 f"cond_sigma={self.cond_sigma}, use_smaps={self.use_smaps}, "
-                f"output={self.output}")
+                f"output={self.output}"
+                + (", fast_glue" if self.fast_glue else "")
+                + (", compile_cascades" if self.compile_cascades else ""))
 
 
 def _check_out(x):

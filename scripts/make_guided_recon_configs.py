@@ -516,10 +516,16 @@ MODELS["tgvn_c6_ownmaps"] = dict(
 # Trained under THIS protocol (vlow AWGN, offline-SENSE target, magnitude loss, the grid's schedule),
 # not upstream's recipe, so it is the like-for-like ceiling for GuideSplit (2.8M) at R8 g1.
 #     MODELS="tgvn_full" SUPPORT_MASK=1 sbatch --export=ALL bigpurple/guided_recon_knee.sbatch
+# COMPILED CASCADES (2026-12-11, the user; models/tgvn/adapter.py SPEED): each cascade
+# torch.compile'd, one static graph per knee width. A step is glue-bound, not compute-bound:
+# A100 1468 -> 694 ms (2.12x), L40S 2256 -> 1377 ms (1.64x), peak memory 38 -> 28 GiB, outputs as
+# eager's to 4e-6 (TF32 off). ~80 s of compiling per new width on an A100. The running g1 run was
+# switched mid-run (its run-dir config); the state dict is unchanged, so it resumed as is.
 TGVN_FULL_SIZE = dict(TGVN_SIZE, num_cascades=14, chans=21)
 MODELS["tgvn_full"] = dict(
     MODELS["tgvn_c6_ownmaps"], model=dict(MODELS["tgvn_c6_ownmaps"]["model"], params=dict(
-        MODELS["tgvn_c6_ownmaps"]["model"]["params"], **TGVN_FULL_SIZE)))
+        MODELS["tgvn_c6_ownmaps"]["model"]["params"], **TGVN_FULL_SIZE,
+        compile_cascades=True)))
 
 # SSDU LOSS (2026-11-23; training/ssdu.py, training.kspace_loss): the same three nets trained
 # without an image-domain loss -- each step the acquired k-space is split into input points and
@@ -703,6 +709,12 @@ MODELS["guide_split_joint_sym_glogit"] = dict(MODELS["guide_split_joint_sym"], m
                                    guide_logit0=-4.0)))
 for _b in ("tgvn_c6_ownmaps", "guide_split_joint_sym", "guide_split_joint_sym_glogit"):
     MODELS[f"{_b}_gacs"] = dict(MODELS[_b], guide_acs=True)
+# The full-size TGVN (tgvn_full, 94M) on the same accelerated-guide protocol (2026-12-11, the user):
+# the ceiling at R8 g4 / g8, as tgvn_full is at g1 (compiled cascades too). On A100s: TGVN runs
+# ~2x faster there than on an L40S.
+#     MODELS="tgvn_full_gacs" GUIDE_ACCELS="4 8" SUPPORT_MASK=1 sbatch --array=0-1 --export=ALL \
+#         -p radiology,a100_long --gres=gpu:a100:1 bigpurple/guided_recon_knee.sbatch
+MODELS["tgvn_full_gacs"] = dict(MODELS["tgvn_full"], guide_acs=True)
 # WALSH MAPS (2026-12-05 ablation). The online ESPIRiT maps (15 lines, kernel 4) are too smooth
 # to follow the coil profile of small bright PDFS markers: the operator's map there is orthogonal
 # to the marker's coil vector (0% captured, the offline target's maps 89%), the marker cannot sit
