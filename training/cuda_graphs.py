@@ -66,7 +66,13 @@ def enabled(flag, device):
 
 
 class StepGraphs:
-    def __init__(self, net, clip_grad=None, warmup=3, max_shapes=8, verbose=True):
+    # max_shapes (2026-12-11): 16, was 8. The knee train set has 9 widths (320-400); the 9th ran
+    # EAGERLY beside the 8 live graphs, so its step needed the eager activations on top of the
+    # graph pool -- 23.3 GB + ~23 GB on a 44 GB L40S, out of memory at step 296 (Ms 32 GuideSplit).
+    # Extra shapes are cheap in the shared pool (8 shapes: 21.0 -> 23.3 GB). Past the limit the
+    # graphs are now dropped and the run goes eager, rather than keeping the pool alive beside an
+    # eager step it may not leave room for.
+    def __init__(self, net, clip_grad=None, warmup=3, max_shapes=16, verbose=True):
         self.net = net
         self.clip = float("inf") if clip_grad is None else float(clip_grad)
         self.warmup = int(warmup)
@@ -100,9 +106,8 @@ class StepGraphs:
             return None
         if key not in self.graphs:
             if len(self.static) >= self.max_shapes:
-                self.eager_keys.add(key)
-                warnings.warn(f"cuda_graphs: more than {self.max_shapes} input shapes; {key} "
-                              f"runs eagerly")
+                self._give_up(f"more than {self.max_shapes} input shapes ({key}); the graphs are "
+                              f"freed so the eager steps have the memory")
                 return None
             msg = None
             try:

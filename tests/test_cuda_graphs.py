@@ -126,3 +126,18 @@ def test_a_syncing_closure_falls_back_to_eager():
         assert G((32, 24), _batch(32, 24, 0), fn) is None
     assert G.failed and G((32, 24), _batch(32, 24, 1), fn) is None
     assert all(p.grad is None for p in net.parameters())   # handed back clean to the eager path
+
+
+@cuda
+def test_too_many_shapes_frees_the_graphs():
+    """Past max_shapes the graphs and their pool are dropped and the run goes eager -- not kept
+    alive beside an eager step (the knee's 9th width beside 8 graphs: out of memory, 2026-12-11)."""
+    net = _Tiny().cuda()
+    G = StepGraphs(net, max_shapes=2, verbose=False)
+    for hw in ((32, 24), (32, 28)):
+        assert G(hw, _batch(*hw, 0), _loss(net)) is not None
+    with pytest.warns(UserWarning, match="more than 2 input shapes"):
+        assert G((32, 20), _batch(32, 20, 0), _loss(net)) is None
+    assert G.failed and not G.graphs and G.pool is None
+    assert G((32, 24), _batch(32, 24, 1), _loss(net)) is None      # eager from here on
+    assert all(p.grad is None for p in net.parameters())
