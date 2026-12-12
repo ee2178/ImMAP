@@ -433,8 +433,11 @@ class GuideSplitLayer(nn.Module):
         """A_t = A_g = one dictionary, B = A^H. Ms = M: W = Wh = I, so with the gates ~1 the net
         starts at the NCSR end, the whole guide shared. Ms < M: W_t = W_g = Q, Wh = Q^H with Q
         (M x Ms) semi-orthogonal (LGGS's W_alpha / W_beta init): s0 = Q^H A_g w, the guide's
-        codes projected onto Ms directions; what lies outside starts in the guide residual. A
-        direct-key gate's query starts as Q^H too (the query and the key in the same frame)."""
+        codes projected onto Ms directions; what lies outside starts in the guide residual.
+        Ms > M (a small code under a wide latent, 2026-12-12): W_t = W_g = Q with Q^H the
+        semi-orthogonal one, so K K^H = I and K s0 = A_g w, the whole guide shared as at Ms = M;
+        Q is dense, so every latent channel gets a gradient from the start. A direct-key
+        gate's query starts as Q^H too (the query and the key in the same frame)."""
         if weight is None:
             weight = torch.randn(self.M, 1, self.P, self.P, dtype=torch.complex64)
         for A in (self.A_t, self.A_g):
@@ -444,6 +447,9 @@ class GuideSplitLayer(nn.Module):
                 set_weight(B, weight.conj())
         if self.Ms == self.M:
             Q = torch.eye(self.M, dtype=torch.complex64)
+        elif self.Ms > self.M:
+            Q, _ = torch.linalg.qr(torch.randn(self.Ms, self.M, dtype=torch.complex64))
+            Q = Q.T.conj()
         else:
             Q, _ = torch.linalg.qr(torch.randn(self.M, self.Ms, dtype=torch.complex64))
         for W in (self.W_t, self.W_g):

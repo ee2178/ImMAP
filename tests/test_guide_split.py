@@ -761,5 +761,24 @@ def test_tie_adjoint():
             assert err <= 1e-3 * float(g0[n].norm()) + 1e-5 * top, (n, err, float(g0[n].norm()))
 
 
+def test_wide_latent_starts_with_the_whole_guide_shared():
+    """Ms > M: K K^H = I at init, so K s0 = A_g w as at Ms = M, and no latent channel starts dead;
+    the net runs and every latent channel of K gets a gradient."""
+    M, Ms = 6, 13
+    for tie_adjoint in (True, False):
+        torch.manual_seed(0)
+        layer = GuideSplitLayer(M, Ms, P=3, stride=2, k_Mh=None, tie_adjoint=tie_adjoint,
+                                prox_kws=dict(Mh=4, guide_window=3))
+        layer.init_filters()
+        W, Wh = layer.W_g.weight[:, :, 0, 0], layer.Wh_g.weight[:, :, 0, 0]
+        assert W.shape == (M, Ms) and Wh.shape == (Ms, M)
+        assert torch.allclose(Wh, W.conj().T, atol=1e-6)
+        assert torch.allclose(W @ Wh, torch.eye(M, dtype=W.dtype), atol=1e-5)
+        code = torch.randn(1, M, 8, 8, dtype=torch.complex64)
+        assert torch.allclose(layer.W_g(layer.Wh_g(code)), code, atol=1e-5)
+        layer.W_g(layer.Wh_g(code)).abs().pow(2).sum().backward()
+        assert (layer.W_g.conv_real.weight.grad.abs().sum((0, 2, 3)) > 0).all()
+
+
 if __name__ == "__main__":
     main()

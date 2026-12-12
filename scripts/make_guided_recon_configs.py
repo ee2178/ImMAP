@@ -848,13 +848,17 @@ MODELS["guide_split_ms32_dualcdl_tied_nogate_l2x"] = dict(
 #   tie       untied, or "_tied": tie_K + tie_A_g, or "_adj": K untied, its adjoint tied,
 #             K^H = W^H exactly (tie_adjoint; 2026-12-11, the user: K is only a matrix multiply,
 #             so a learned second map for its adjoint has no place in the unrolling -- halves the
-#             per-layer latent maps, the threshold's W's stay LGGS's shared ones)
-# Names: guide_split_ms{Ms}_dualcdl[_l2][_tied|_adj]. The gate stays on throughout (one change from the
+#             per-layer latent maps, the threshold's W's stay LGGS's shared ones), or "_tieAg" /
+#             "_adj_tieAg": tie_A_g ALONE, K per layer (2026-12-12, the user). Replacing one weight
+#             family of the trained Ms 32 net by a single map for all 30 layers cost 0.5 dB for A_g
+#             and 4-6 dB for K, A_t or B_t: is A_g the part that is free to share?
+# Names: guide_split_ms{Ms}_dualcdl[_l2][_tied|_adj|_tieAg|_adj_tieAg]. The gate stays on throughout (one change from the
 # finished runs); the Ms 32 pair _tied / _tied_nogate measures the gate on its own.
 #     MODELS="<missing cells>" GUIDE_ACCELS=1 SUPPORT_MASK=1 sbatch --array=0-(n-1) ...
 GRID_MS = (16, 32, 81, 169)
 GRID_RESIDUALS = ("l1", "l2")
-GRID_TIE = {None: {}, "tied": dict(tie_K=True, tie_A_g=True), "adj": dict(tie_adjoint=True)}
+GRID_TIE = {None: {}, "tied": dict(tie_K=True, tie_A_g=True), "adj": dict(tie_adjoint=True),
+            "tieAg": dict(tie_A_g=True), "adj_tieAg": dict(tie_adjoint=True, tie_A_g=True)}
 
 
 def grid_cell(ms, residual, tie):
@@ -876,7 +880,23 @@ for _ms in GRID_MS:
             if _cell in MODELS:
                 # the cells that already ran under these names must be the same nets
                 assert MODELS[_cell]["model"] == _spec["model"], _cell
+            if _tie in ("tieAg", "adj_tieAg"):
+                # the online maps their twins (and TGVN full) trained on, 0.05, not today's
+                # ONLINE_ESPIRIT_ROWSPACE: the shared A_g is the only change
+                _spec["online_smaps_kws"] = dict(_spec.get("online_smaps_kws") or {},
+                                                 thresh_rowspace=0.05)
             MODELS[_cell] = _spec
+# SMALL CODE, WIDE LATENT (2026-12-12, the user): the opposite of the width grid -- Ms held at 169,
+# the code M shrunk to 81 or 32. M sets the size of everything but the latent's own prior (the three
+# dictionaries ~ M P^2, K ~ M Ms), so 4.9M parameters fall to 2.4M and 0.96M while the guided group
+# threshold keeps its 169 channels. K's adjoint tied; the M = 169 end is guide_split_ms169_dualcdl_adj,
+# whose online maps (thresh_rowspace 0.05) these keep. Names: guide_split_m{M}_ms169_dualcdl_adj.
+for _m in (32, 81):
+    MODELS[f"guide_split_m{_m}_ms169_dualcdl_adj"] = dict(
+        MODELS["guide_split_ms169_dualcdl_adj"],
+        model=dict(type="GuideSplit", params=dict(
+            MODELS["guide_split_ms169_dualcdl_adj"]["model"]["params"], M=_m)),
+        online_smaps_kws=dict(thresh_rowspace=0.05))
 MODELS["guide_split_joint_sym_glogit_gacs_l2x"] = dict(
     MODELS["guide_split_joint_sym_glogit_gacs"], model=dict(
         type="GuideSplit", params=dict(
